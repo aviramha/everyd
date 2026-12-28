@@ -4,45 +4,70 @@ apiVersion: core.everyd.dev/v1
 kind: Namespace
 metadata:
   name: everyd-system
-  labels: { site: core }
+  labels:
+    site: core
 ---
 apiVersion: core.everyd.dev/v1
 kind: RoleBinding
-metadata: { name: platform-admins, scope: global }
+metadata:
+  name: platform-admins
+  scope: global
 spec:
-  subjects: ["group:platform@acme.com"]
+  subjects:
+    - group:platform@acme.com
   role: admin
 ---
 # Operators authenticate like any other RBAC subject and can only lease their authorized kinds & namespaces.
 apiVersion: core.everyd.dev/v1
 kind: Role
-metadata: { name: aws-operator, scope: global }
+metadata:
+  name: aws-operator
+  scope: global
 spec:
   rules:
-    - { kinds: [aws.everyd.dev/v1/RdsInstance], verbs: [lease] }
+    - kinds:
+        - aws.everyd.dev/v1/RdsInstance
+      verbs:
+        - lease
 ---
 apiVersion: core.everyd.dev/v1
 kind: RoleBinding
-metadata: { name: aws-operator, scope: global }
+metadata:
+  name: aws-operator
+  scope: global
 spec:
-  subjects: ["spiffe://acme.com/ns/everyd-system/sa/aws-operator"]
+  subjects:
+    - spiffe://acme.com/ns/everyd-system/sa/aws-operator
   role: aws-operator
-  match: { namespaces: { site: core } }
+  match:
+    namespaces:
+      site: core
 ---
 apiVersion: core.everyd.dev/v1
 kind: Role
-metadata: { name: k8s-operator, scope: global }
+metadata:
+  name: k8s-operator
+  scope: global
 spec:
   rules:
-    - { kinds: [kubernetes.everyd.dev/v1/Deployment, kubernetes.everyd.dev/v1/Service], verbs: [lease] }
+    - kinds:
+        - kubernetes.everyd.dev/v1/Deployment
+        - kubernetes.everyd.dev/v1/Service
+      verbs:
+        - lease
 ---
 apiVersion: core.everyd.dev/v1
 kind: RoleBinding
-metadata: { name: k8s-operator-core, scope: global }
+metadata:
+  name: k8s-operator-core
+  scope: global
 spec:
-  subjects: ["spiffe://acme.com/ns/everyd-system/sa/k8s-operator"]
+  subjects:
+    - spiffe://acme.com/ns/everyd-system/sa/k8s-operator
   role: k8s-operator
-  match: { namespaces: { site: core } }
+  match:
+    namespaces:
+      site: core
 ---
 apiVersion: aws.everyd.dev/v1
 kind: RdsInstance
@@ -61,7 +86,8 @@ apiVersion: kubernetes.everyd.dev/v1
 kind: Deployment
 metadata:
   name: everyd
-  dependsOn: [RdsInstance/everyd]
+  dependsOn:
+    - RdsInstance/everyd
   enforce: all
 spec:
   replicas: 2
@@ -77,19 +103,21 @@ spec:
 ---
 apiVersion: kubernetes.everyd.dev/v1
 kind: Service
-metadata: { name: everyd }
+metadata:
+  name: everyd
 spec:
   target: ${ref("Deployment/everyd")}
   host: everyd.acme.internal
   tls: true
 ---
 # Operators hold their own native credentials (IRSA / K8s ServiceAccount) and connect outbound to everyd.
-# To manage a private edge cluster or separate AWS account, deploy another operator there bound to e.g. { site: edge }.
+# To manage a private edge cluster or separate AWS account, deploy another operator there bound to label `site: edge`.
 apiVersion: kubernetes.everyd.dev/v1
 kind: Deployment
 metadata:
   name: aws-operator
-  dependsOn: [Service/everyd]
+  dependsOn:
+    - Service/everyd
   enforce: all
 spec:
   replicas: 1
@@ -102,7 +130,8 @@ apiVersion: kubernetes.everyd.dev/v1
 kind: Deployment
 metadata:
   name: k8s-operator
-  dependsOn: [Service/everyd]
+  dependsOn:
+    - Service/everyd
   enforce: all
 spec:
   replicas: 1

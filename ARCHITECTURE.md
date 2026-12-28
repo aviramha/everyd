@@ -26,7 +26,7 @@ Minimal design for bootstrapping and running a secure, distributed `everyd` clus
 - **Operators** *are* the distributed workers. You place an operator wherever its target lives — inside the core cluster, a private VPC, another cloud account, or locally under `everyctl --local`.
   - Each operator holds its own native credentials (AWS IRSA / Pod Identity, K8s ServiceAccount, Vault Agent, env vars — or your laptop's `AWS_PROFILE`/`KUBECONFIG` during `--local`).
   - Operators connect **outbound over TLS** to `everyd` (no inbound ports into private networks, and no PostgreSQL access), register the `apiVersion`/`kind` schemas they serve, and pull leased work only for the kinds and namespaces their `RoleBinding` allows.
-  - **Multi-cluster / multi-account:** either run one operator per target scoped to matching namespaces (e.g. a `k8s-operator` inside `edge-vpc` bound to `{ site: edge }` — hard credential isolation for free), or put target-specific fields directly on the resource's `spec` (e.g. `spec.region`, `spec.accountId`).
+  - **Multi-cluster / multi-account:** either run one operator per target scoped to matching namespaces (e.g. a `k8s-operator` inside `edge-vpc` bound to label `site: edge` — hard credential isolation for free), or put target-specific fields directly on the resource's `spec` (e.g. `spec.region`, `spec.accountId`).
 
 ### Bootstrap (placing `everyd` compute)
 
