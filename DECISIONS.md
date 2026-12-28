@@ -10,9 +10,9 @@ Comment on the PR or change a line here in a new one. Don't settle an open decis
 
 ## Settled for v1
 
-- **One-shot first, daemon second:** v1 runs `everyctl` as a one-shot CLI/CI job over PostgreSQL with zero control-plane compute to deploy. v2 wraps the exact same engine and PostgreSQL schema in a continuous distributed `everyd` server.
+- **No API server or always-on compute in v1:** you run `everyctl bootstrap` once from your machine to provision PostgreSQL (which adopts itself via `Find(key)`), then CI connects directly to that PostgreSQL for one-shot `everyctl sync` runs. v2 adds the continuous distributed `everyd` API server on the exact same PostgreSQL schema.
 - **Every kind is strictly global or namespaced** (no per-instance `scope` field).
-- **No `Connection` or `Provider` core kinds:** operators use their own native runtime credentials (CI OIDC, env, `KUBECONFIG`, IRSA in v2); target-specific settings live on the resource `spec`.
+- **No `Connection` or `Provider` core kinds:** operators use their own native runtime credentials (laptop/CI OIDC, env, `KUBECONFIG`, IRSA in v2); target-specific settings live on the resource `spec`.
 
 ## Proposed for v1
 

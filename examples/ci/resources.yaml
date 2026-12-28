@@ -1,4 +1,5 @@
-# Managed by one-shot CI runs (see github-workflow.yaml) with state in PostgreSQL.
+# 1. Bootstrap PostgreSQL once from your machine: everyctl bootstrap ./examples/ci
+# 2. Point CI's EVERYD_DATABASE_URL at it; CI then runs one-shot sync (see github-workflow.yaml).
 apiVersion: core.everyd.dev/v1
 kind: Namespace
 metadata:
@@ -10,9 +11,23 @@ metadata:
 apiVersion: aws.everyd.dev/v1
 kind: RdsInstance
 metadata:
+  name: everyd-state
+  stateStore: true                # provisioned & initialized by `everyctl bootstrap`, then self-managed
+  onDelete: retain                # never delete Everyd's own state database
+  approval: onDrift
+spec:
+  region: us-east-1
+  engine: postgres
+  version: "17"
+  multiAz: true
+  tls: required
+---
+apiVersion: aws.everyd.dev/v1
+kind: RdsInstance
+metadata:
   name: orders
-  onDelete: retain                # never delete production database automatically
-  approval: onDrift               # emit a pending Change if modified outside Everyd
+  onDelete: retain
+  approval: onDrift
 spec:
   region: us-east-1
   engine: postgres

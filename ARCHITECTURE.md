@@ -1,12 +1,13 @@
 # Architecture (v1 MVP)
 
-Minimal design for v1: a **one-shot CLI/CI engine backed by PostgreSQL** — no always-on server or control-plane compute required. The exact same PostgreSQL schema, `Change` model and 5-call operator contract extend directly to the continuous distributed `everyd` server in v2 (see [FUTURE.md](FUTURE.md)).
+Minimal design for v1: a **one-shot CLI/CI engine backed directly by PostgreSQL** — **no API server and no always-on compute**. You bootstrap PostgreSQL once from your machine, and CI connects to that PostgreSQL for one-shot runs. The exact same PostgreSQL schema, `Change` model and 5-call operator contract extend directly to the continuous distributed `everyd` server in v2 (see [FUTURE.md](FUTURE.md)).
 
 ```text
-  GitHub Actions / CI / laptop
+  1. Laptop (once): everyctl bootstrap  ──► creates PostgreSQL & adopts it into itself
+  2. CI (per PR / merge / cron):
          │
          ▼
-  ┌─ everyctl (one-shot engine) ───────────────┐
+  ┌─ everyctl (one-shot engine, no API) ───────┐
   │  reads manifests, observes live state,     │
   │  proposes / approves / applies Changes     │
   └──────┬─────────────────────────────┬───────┘
@@ -17,9 +18,21 @@ Minimal design for v1: a **one-shot CLI/CI engine backed by PostgreSQL** — no 
     changes, history)
 ```
 
-## One-shot execution (`everyctl sync`)
+## Bootstrap PostgreSQL and one-shot sync
 
-Instead of running a daemon, CI (or a developer) runs `everyctl` on each PR, merge, or schedule:
+### 1. Bootstrap from your machine (once)
+
+```console
+$ everyctl bootstrap ./examples/ci
+```
+
+1. `everyctl` finds the state database resource marked `metadata.stateStore: true` (and `onDelete: retain`, e.g. `RdsInstance/everyd-state`) and provisions it using a local operator with your machine's credentials (e.g. `AWS_PROFILE`).
+2. Once PostgreSQL is ready, `everyctl` connects directly to it over TLS, runs schema migrations, and adopts `RdsInstance/everyd-state` into that PostgreSQL via `Find(key)` — leaving no local state behind.
+3. Point CI's `EVERYD_DATABASE_URL` at the bootstrapped PostgreSQL. From then on, CI manages both your resources and the PostgreSQL instance itself. If your laptop dies mid-bootstrap, rerunning adopts the database via `Find(key)`.
+
+### 2. One-shot sync from CI (`everyctl sync`)
+
+Instead of running a daemon or API server, CI (or a developer) runs `everyctl` directly against PostgreSQL on each PR, merge, or schedule:
 
 - **`everyctl sync --propose`** (PRs & scheduled drift checks):
   1. Loads manifests from the folder and compares against `resources` in PostgreSQL.
@@ -48,7 +61,8 @@ Every resource uses the Kubernetes 4-key shape: `apiVersion`, `kind`, `metadata`
 
 **Metadata control fields:**
 - `approval`: `auto` (default: auto-approve non-destructive changes on `--apply`), `onDrift` (require explicit approval/accept for external drift), or `always`. Destructive changes (`delete` / `replace`) always require approval.
-- `onDelete`: `delete` (default) or `retain` (unmanage without deleting externally).
+- `onDelete`: `delete` (default) or `retain` (unmanage without deleting externally — required on the bootstrapped PostgreSQL).
+- `stateStore`: `true` on the PostgreSQL resource that `everyctl bootstrap` provisions and initializes.
 - `dependsOn`: explicit ordering when no reference links two resources.
 
 **References:** typed CEL `${ref("Kind/name").status.field}` extracts dependencies statically to order creates and reverse-order deletes without text templating.
