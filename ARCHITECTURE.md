@@ -65,7 +65,7 @@ Every resource has the Kubernetes 4-key shape: `apiVersion`, `kind`, `metadata`,
 
 ## First-class `Change` loop
 
-Instead of separate `plan`, `drift`, and `approve` subsystems, every external mutation is a `Change` resource:
+Instead of separate `plan`, `drift`, and `approve` subsystems, every external mutation is a `Change` resource. **`resource.spec` is always the approved desired state**, and **`resource.status.observed` is always live reality**:
 
 ```yaml
 apiVersion: core.everyd.dev/v1
@@ -77,21 +77,26 @@ metadata:
     batch: apply-8f3a
 spec:
   target: RdsInstance/everyd
-  reason: drift                   # apply | drift | delete
+  reason: apply                   # apply | drift | delete
   action: replace                 # create | update | replace | delete
   destructive: true
+  proposedSpec:                   # set for pending apply; committed to target spec on approve
+    version: "17"
   diff:
     spec.version: "16 -> 17"
   hash: sha256:9f2c...            # binds exact spec + observed state
-  decision: pending               # pending | approved | rejected | accepted
+  decision: pending               # apply: approved|rejected; drift: approved|accepted
 status:
-  phase: waiting                  # waiting | running | applied | failed | stale
+  phase: waiting                  # waiting | running | applied | rejected | failed | stale
 ```
 
-1. **Apply (`everyctl apply`):** writes desired `spec` to PostgreSQL (and updates `resource_deps` in the same transaction). `everyctl diff` previews before writing.
-2. **Observe & propose:** operators continuously compare `spec` vs live state (diffing only declared `spec` fields so unmanaged fields stay untouched). When they differ, the operator upserts a `Change` with `reason: apply | drift | delete`, `diff`, `destructive`, and `hash`.
-3. **Decide:** non-destructive `Change`s on auto resources are marked `decision: approved` immediately. Destructive or gated `Change`s wait in `decision: pending` until someone (or a future reviewer operator) approves them (`everyctl approve`), governed by normal RBAC (`kinds: [Change], verbs: [approve]`). Setting `decision: accepted` on a `drift` `Change` syncs observed state back into the target's `spec`.
-4. **Execute:** operators **only** execute `Change`s with `decision: approved`, re-checking `hash` so stale approvals never run.
+1. **Apply (`everyctl apply`):** previews via `diff`.
+   - **Auto-approved** (non-destructive on `approval: auto`): PostgreSQL atomically updates `resource.spec` (and `resource_deps`) and inserts an `approved` `Change` in one transaction.
+   - **Gated** (destructive or `approval: always`): `resource.spec` stays untouched; Everyd inserts a `pending` `Change` holding `proposedSpec`.
+   - **Decisions on `apply`:** `approve` atomically commits `proposedSpec` into `resource.spec` and marks the `Change` `approved`; `reject` closes the `Change` while leaving `resource.spec` untouched (matching live reality, with no reconcile loop).
+2. **Observe & drift:** operators continuously compare `resource.spec` vs live state (diffing only declared `spec` fields) and update `status.observed`. When live state differs from `spec`, the operator upserts a `Change` with `reason: drift`.
+   - **Decisions on `drift`:** `approve` reverts live state back to `resource.spec`; `accept` updates `resource.spec` to match `status.observed` and closes the `Change`. (On `approval: auto`, non-destructive drift auto-approves.)
+3. **Execute:** operators **only** execute `Change`s with `decision: approved`, re-checking `hash` so stale approvals never run. Approvals use normal RBAC (`kinds: [Change], verbs: [approve]`).
 
 Because `Change` is a normal watchable resource, advanced workflows (AI reviewers, Slack/GitHub bots, maintenance-window gates, drift-to-PR bots) are just operators watching `kind: Change` — no core engine bloat.
 
