@@ -1,0 +1,113 @@
+# Run: everyctl bootstrap ./examples/bootstrap
+# Places PostgreSQL + HA everyd API + distributed workers, then hands state over so everyd manages itself.
+apiVersion: core.everyd.dev/v1
+kind: Namespace
+metadata:
+  name: everyd-system
+  labels: { team: platform }
+---
+apiVersion: core.everyd.dev/v1
+kind: RoleBinding
+metadata: { name: platform-admins, scope: global }
+spec:
+  subjects: ["group:platform@acme.com"]
+  role: admin
+---
+apiVersion: core.everyd.dev/v1
+kind: Connection
+metadata: { name: aws-core }
+spec:
+  provider: aws
+  worker: core                    # served by workers carrying the "core" identity
+  credentials:
+    secretRef: aws-oidc://core/everyd-bootstrap
+---
+apiVersion: core.everyd.dev/v1
+kind: Connection
+metadata: { name: k8s-core }
+spec:
+  provider: kubernetes
+  worker: core
+  credentials:
+    secretRef: k8s://everyd-system/core-kubeconfig
+---
+apiVersion: core.everyd.dev/v1
+kind: Connection
+metadata: { name: k8s-edge }
+spec:
+  provider: kubernetes
+  worker: edge-vpc                # served by the worker inside the private edge VPC
+  credentials:
+    secretRef: vault://edge-vpc/kubeconfig
+---
+apiVersion: aws.everyd.dev/v1
+kind: RdsInstance
+metadata:
+  name: everyd
+  connection: aws-core
+  onDelete: retain                # never delete the control plane's own database
+spec:
+  engine: postgres
+  version: "17"
+  multiAz: true
+  publicAccess: false
+  tls: required
+---
+apiVersion: kubernetes.everyd.dev/v1
+kind: Deployment
+metadata:
+  name: everyd-api
+  connection: k8s-core
+  dependsOn: [RdsInstance/everyd]
+  enforce: all
+spec:
+  replicas: 2
+  image: ghcr.io/everyd/everyd:0.1.0
+  args: ["--role=api"]
+  port: 8443
+  env:
+    EVERYD_URL: https://everyd.acme.internal
+    EVERYD_DATABASE_URL: ${ref("RdsInstance/everyd").status.url}  # sensitive: encrypted in state
+    EVERYD_OIDC_ISSUER: https://idp.acme.com
+    EVERYD_OIDC_CLIENT_ID: everyd
+    EVERYD_FIRST_ADMIN: group:platform@acme.com
+  secretEnv:
+    EVERYD_ENCRYPTION_KEY: k8s://everyd-system/everyd-kms-key
+---
+apiVersion: kubernetes.everyd.dev/v1
+kind: Service
+metadata:
+  name: everyd-api
+  connection: k8s-core
+spec:
+  target: ${ref("Deployment/everyd-api")}
+  host: everyd.acme.internal
+  tls: true
+---
+apiVersion: kubernetes.everyd.dev/v1
+kind: Deployment
+metadata:
+  name: everyd-worker-core
+  connection: k8s-core
+  dependsOn: [Service/everyd-api]
+  enforce: all
+spec:
+  replicas: 2
+  image: ghcr.io/everyd/everyd:0.1.0
+  args: ["--role=worker", "--worker-id=core"]
+  env:
+    EVERYD_SERVER: ${ref("Service/everyd-api").status.url}
+---
+apiVersion: kubernetes.everyd.dev/v1
+kind: Deployment
+metadata:
+  name: everyd-worker-edge
+  connection: k8s-edge            # placed inside the private edge VPC; connects outbound over TLS
+  dependsOn: [Service/everyd-api]
+  enforce: all
+spec:
+  replicas: 1
+  image: ghcr.io/everyd/everyd:0.1.0
+  args: ["--role=worker", "--worker-id=edge-vpc"]
+  env:
+    EVERYD_SERVER: ${ref("Service/everyd-api").status.url}

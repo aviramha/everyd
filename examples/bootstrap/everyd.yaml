@@ -1,0 +1,3 @@
+name: everyd-cluster
+namespace: everyd-system
+server: https://everyd.acme.internal
