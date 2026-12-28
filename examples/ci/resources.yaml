@@ -1,0 +1,36 @@
+# Managed by one-shot CI runs (see github-workflow.yaml) with state in PostgreSQL.
+apiVersion: core.everyd.dev/v1
+kind: Namespace
+metadata:
+  name: shop-prod
+  labels:
+    team: shop
+    env: prod
+---
+apiVersion: aws.everyd.dev/v1
+kind: RdsInstance
+metadata:
+  name: orders
+  onDelete: retain                # never delete production database automatically
+  approval: onDrift               # emit a pending Change if modified outside Everyd
+spec:
+  region: us-east-1
+  engine: postgres
+  version: "17"
+  multiAz: true
+  publicAccess: false
+  tls: required
+---
+apiVersion: kubernetes.everyd.dev/v1
+kind: Deployment
+metadata:
+  name: api
+  dependsOn:
+    - RdsInstance/orders
+spec:
+  replicas: 4
+  image: ghcr.io/acme/shop-api:1.4.0
+  port: 8080
+  env:
+    DATABASE_URL: ${ref("RdsInstance/orders").status.url}  # sensitive: encrypted in PostgreSQL
+    PORT: "8080"

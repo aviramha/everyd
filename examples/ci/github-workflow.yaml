@@ -1,0 +1,29 @@
+# Copy to .github/workflows/everyd.yaml
+# v1 runs everyctl as a one-shot job in CI — no always-on everyd server required.
+name: everyd
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: "0 * * * *"           # hourly one-shot drift check
+permissions:
+  contents: read
+  id-token: write                 # short-lived AWS/cloud OIDC; no static cloud keys
+  pull-requests: write            # posts proposed Changes on PRs
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      EVERYD_DATABASE_URL: ${{ secrets.EVERYD_DATABASE_URL }}
+      EVERYD_KMS_KEY_ARN: ${{ vars.EVERYD_KMS_KEY_ARN }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: everyd/setup-everyctl@v1
+      - name: Propose changes (PR or scheduled drift check)
+        if: github.event_name != 'push'
+        run: everyctl sync --propose --comment ./examples/ci
+      - name: Apply approved changes (on merge)
+        if: github.event_name == 'push'
+        run: everyctl sync --apply ./examples/ci

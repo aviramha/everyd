@@ -1,16 +1,16 @@
-# Roadmap (MVP)
+# Roadmap
 
-Three milestones to reach a secure, bootstrapped, distributed `everyd` cluster. Each milestone is done when its check passes.
+Start with a zero-daemon v1 usable from CI, then add the continuous distributed `everyd` server on the exact same PostgreSQL schema. Each milestone is done when its check passes.
 
 | | Milestone | Done when |
 |---|---|---|
-| 1 | **Local engine & `Change` loop.** Run `everyctl --local` with a Docker operator: declare a container, apply, observe drift as `Change` resources, approve destructive changes | Killing `everyctl` at any point during create/update/delete never loses the container or creates a duplicate |
-| 2 | **Secure distributed server.** Run HA `everyd` replicas over private PostgreSQL (partial unique index, dependency-aware `SKIP LOCKED`, `lease_epoch` + `hash` CAS) with TLS, OIDC, RBAC, encrypted sensitive fields, and outbound-only distributed operators | Under load, API restarts and operator disconnects, no `Change` is missed, executed out of dependency order, or committed by an expired/unauthorized operator |
-| 3 | **Self-bootstrapped cluster.** Run `everyctl bootstrap ./cluster` to place PostgreSQL (`onDelete: retain`), `everyd`, and initial operators, then adopt via normal `apply` + `Find(key)` | A fresh cluster bootstraps in one command, survives a mid-bootstrap crash via adoption, and reconciles its own compute afterward |
+| 1 | **v1 local & PostgreSQL one-shot engine.** `everyctl sync --propose` / `--apply` with a Docker operator: `Change` table (partial unique index, `resource_deps` DAG `SKIP LOCKED`, `lease_epoch` + `hash` CAS), encrypted `sensitive: true` fields, destructive approval gate | Killing `everyctl` mid-create/update/delete never loses or duplicates a container; overlapping runs never race or apply stale approvals |
+| 2 | **v1 CI workflow + first real operator** (e.g. AWS/K8s or GitHub). PRs run `sync --propose`, merges run `sync --apply`, scheduled workflow checks drift (`reason: drift`) | A real resource is managed end-to-end from GitHub Actions with OIDC creds, empty diff after sync, and destructive changes blocked until approved |
+| 3 | **v2 continuous distributed `everyd` server.** Wrap the same engine + PostgreSQL in HA `everyd` replicas (TLS, OIDC, Kubernetes-style RBAC), outbound-only distributed operators, and `everyctl bootstrap` placing `everyd` compute | A fresh cluster bootstraps in one command, survives mid-bootstrap crash via `Find(key)` adoption, and reconciles continuously across multiple networks |
 
-## After MVP
+## After v2
 
-Iterated on top of this foundation — design notes preserved in [FUTURE.md](FUTURE.md):
+Built on top of `kind: Change` — design notes preserved in [FUTURE.md](FUTURE.md):
 
 1. Governance as `Change` operators (`ClusterPolicy`/`Policy`, human & AI/webhook reviewers, Slack/GitHub bots)
 2. SaaS onboarding (`import`, drift-to-PR operator, drift circuit-breaker)
