@@ -6,70 +6,58 @@ Minimal design for bootstrapping and running a secure, distributed `everyd` clus
   Git / CI / laptop (everyctl — embeds engine for --local & bootstrap)
           │ HTTPS + OIDC
           ▼
-  ┌─ everyd (--role=api, N replicas) ──────────┐
-  │  OIDC auth, RBAC, planner, lease API       │
+  ┌─ everyd (N stateless HA replicas) ─────────┐
+  │  OIDC auth, RBAC, planner, lease queue     │
+  │  (holds ZERO external credentials)         │
   └──────┬─────────────────────────────▲───────┘
-         │ TLS (private network)       │ outbound TLS + scoped worker identity
+         │ TLS (private network)       │ outbound TLS + RBAC-scoped identity
          ▼                             │
-     PostgreSQL          ┌─────────────┴──────────────────────┐
-   (revisions, state,    │ everyd --role=worker (1..N sites)  │
-    work queue, audit)   │ resolves local secretRefs,         │
-                         │ runs operators (subprocesses)      │
-                         └─────────────┬──────────────────────┘
+     PostgreSQL          ┌─────────────┴──────────────────────────┐
+   (revisions, state,    │ Operators (distributed workers, 1..N)  │
+    work queue, audit)   │ own native creds (IRSA, SA, Vault...)  │
+                         └─────────────┬──────────────────────────┘
                                        ▼
                            External APIs (K8s, AWS, Docker...)
 ```
 
-## Modes and topology
+## Control plane and distributed operators
 
-Both `everyctl` and `everyd` embed the same engine. PostgreSQL transactions enforce all invariants, so multiple `everyd` replicas run active-active without leader election.
-
-| Role / Mode | Purpose |
-|---|---|
-| `everyctl --local` | Local engine + temporary private PostgreSQL under `~/.everyd` (trying it out, bootstrap) |
-| `everyd` (all-in-one) | Single-site server running both API and workers |
-| `everyd --role=api` | Stateless HA control plane; talks to PostgreSQL, never holds provider credentials |
-| `everyd --role=worker` | Distributed worker placed near target resources; connects **outbound over TLS** to the API, never touches PostgreSQL directly |
+- **`everyd`** is a stateless control plane (API, planner, revision store, leased work queue). PostgreSQL transactions enforce all invariants, so N replicas run active-active without leader election. `everyd` never stores or uses external cloud/SaaS credentials.
+- **Operators** *are* the distributed workers. You place an operator wherever its target lives — inside the core cluster, a private VPC, another cloud account, or locally under `everyctl --local`.
+  - Each operator holds its own native credentials (AWS IRSA / Pod Identity, K8s ServiceAccount, Vault Agent, env vars — or your laptop's `AWS_PROFILE`/`KUBECONFIG` during `--local`).
+  - Operators connect **outbound over TLS** to `everyd` (no inbound ports into private networks, and no PostgreSQL access), register the `apiVersion`/`kind` schemas they serve, and pull leased work only for the kinds and namespaces their `RoleBinding` allows.
+  - **Multi-cluster / multi-account:** either run one operator per target scoped to matching namespaces (e.g. a `k8s-operator` inside `edge-vpc` bound to `{ site: edge }` — hard credential isolation for free), or put target-specific fields directly on the resource's `spec` (e.g. `spec.region`, `spec.accountId`).
 
 ### Bootstrap (placing `everyd` compute)
 
-Bootstrapping a cluster is declaring PostgreSQL + `everyd`'s own compute in normal manifests and running:
+Bootstrapping a cluster is declaring PostgreSQL, `everyd`, and initial operators in normal manifests and running:
 
 ```console
 $ everyctl bootstrap ./cluster
 ```
 
-1. `everyctl` runs the embedded engine locally (with local subprocess providers) to create PostgreSQL and place `everyd` compute on Kubernetes, Docker, ECS, Cloud Run or a VM.
-2. Once `everyd` passes its TLS healthcheck, `everyctl` authenticates via OIDC (as `EVERYD_FIRST_ADMIN`), transfers desired and observed state through the API, and deletes temporary local state.
-3. `everyd` now manages its own compute (with its database marked `metadata.onDelete: retain`) and every other resource. If the laptop dies mid-bootstrap, rerunning adopts already-created objects via crash recovery.
-
-### Distributed worker placement
-
-To manage resources inside a private VPC, cluster or separate cloud account without opening inbound ports:
-- Declare an `everyd --role=worker` workload inside that network (or start it there manually).
-- The worker authenticates outbound to `everyd` over TLS with a workload identity (OIDC/mTLS) bound to specific `Connection`s.
-- It pulls leased work only for those connections and resolves `secretRef:` credentials locally (e.g. from that VPC's Vault, AWS Secrets Manager or K8s Secret), so the control plane never sees those credentials.
+1. `everyctl` runs the embedded engine locally (spawning local operator binaries using your laptop's credentials) to create PostgreSQL and place `everyd` and its in-cluster operators on Kubernetes, Docker, ECS, Cloud Run or a VM.
+2. Once `everyd` passes its TLS healthcheck, `everyctl` signs in via OIDC (as `EVERYD_FIRST_ADMIN`) and runs a normal `apply ./cluster` against `everyd`.
+3. Because each bootstrap resource was tagged with its deterministic crash-safety key, `everyd`'s operators adopt the existing database and deployments via `Find(key)` into PostgreSQL — no separate state-transfer protocol needed.
+4. `everyd` now reconciles its own compute (with its database marked `metadata.onDelete: retain`) and everything else. If the laptop dies mid-bootstrap, rerunning adopts already-created objects.
 
 ## Minimal resource model
 
-Every resource has the Kubernetes 4-key shape: `apiVersion`, `kind`, `metadata`, `spec` (plus engine-managed `status`, `generation`, `resourceVersion`). Versioned schemas define types; Everyd does not implement the Kubernetes API.
+Every resource has the Kubernetes 4-key shape: `apiVersion`, `kind`, `metadata`, `spec` (plus engine-managed `status`, `generation`, `resourceVersion`). Versioned schemas are registered by operators; Everyd does not implement the Kubernetes API.
 
-**Four MVP core kinds** (`core.everyd.dev/v1`):
+**Three MVP core kinds** (`core.everyd.dev/v1`):
 
 | Kind | Scope | Purpose |
 |---|---|---|
 | `Namespace` | Global (admin) | Isolation boundary with admin-only labels |
-| `Connection` | Namespaced (admin) | Provider credentials (`secretRef`) + optional worker scope + `metadata.allow` |
-| `Provider` | Global (admin) | Installs a signed operator package (subprocess on workers) |
-| `RoleBinding` | Namespaced or `scope: global` | Grants built-in `viewer`, `editor` or `admin` to OIDC subjects |
+| `Role` | Namespaced or `scope: global` | Permission rules (`kinds` + `verbs`); pre-seeded built-ins: `viewer`, `editor`, `admin` |
+| `RoleBinding` | Namespaced or `scope: global` | Grants a `Role` to humans, CI or operators (with label `match` when global) |
 
 **Metadata control fields:**
-- `connection`: credential to use (optional when the namespace has only one connection for that provider).
 - `enforce`: drift-reverted field paths or `all` (default: report only).
 - `onDelete`: `delete` (default) or `retain` (unmanage without deleting externally — required for the cluster's own DB).
-- `allow`: cross-namespace permission list on `Connection` (and extendable to any resource later).
 - `dependsOn`: explicit ordering when no reference links two resources.
-- `scope: global`: explicitly marks a `RoleBinding` cluster-wide (admin-only, fail-safe with folder defaults).
+- `scope: global`: explicitly marks a `Role` or `RoleBinding` cluster-wide (admin-only, fail-safe with folder defaults).
 
 **References:** typed CEL `${ref("Kind/name").status.field}` extracts dependencies statically to order applies and deletes without text templating.
 
@@ -84,30 +72,30 @@ etcd semantics (revisions, watches, compaction) on PostgreSQL, without the etcd 
 
 ## Reconciliation and crash safety
 
-Work is queued in PostgreSQL and claimed with `FOR UPDATE SKIP LOCKED` using an expiring lease + fencing token (no DB transaction stays open during external calls). Expired workers are rejected on commit, so operators must be idempotent. Per-provider rate limits are enforced across all workers.
+Work is queued in PostgreSQL and claimed with `FOR UPDATE SKIP LOCKED` using an expiring lease + fencing token (no DB transaction stays open during external calls). Expired operators are rejected on commit, so operators must be idempotent. Per-operator rate limits are enforced across all instances.
 
-- **Crash safety:** Before creating an external object, the engine (1) writes create intent, (2) calls `Create(key, want)` with an idempotency key/marker, (3) stores the returned external ID. On retry without an ID, the engine calls `Find(key)` to adopt it. If an operator declares its API supports neither keys nor lookup, the engine pauses for a human instead of risking a duplicate.
-- **Async readiness:** `Create`, `Update` and `Delete` return once accepted; workers re-poll `Observe` with backoff until `ready: true`, never holding a lease across slow provisions.
+- **Crash safety:** Before creating an external object, the engine (1) writes create intent, (2) calls `Create(key, want)` with an idempotency key/marker, (3) stores the returned external ID. On retry (or bootstrap adoption) without an ID, the engine calls `Find(key)` to adopt it. If an operator declares its API supports neither keys nor lookup, the engine pauses for a human instead of risking a duplicate.
+- **Async readiness:** `Create`, `Update` and `Delete` return once accepted; operators re-poll `Observe` with backoff until `ready: true`, never holding a lease across slow provisions.
 - **Field-level diffs & destructive changes:** Only declared `spec` fields are diffed/written (leaving unmanaged fields untouched). Deletes and updates to `replace: true` fields are flagged destructive and require explicit confirmation.
 
-## Operators (5-call contract)
+## Operator contract (5 calls)
 
-A provider is a signed OCI package containing operators that implement five calls:
+Operators implement five calls; the engine owns queueing, leases, retries, rate limits, diffs and drift:
 
 ```text
-Observe(conn, id) -> { spec, status, ready }
-Create(conn, key, want) -> id
-Update(conn, id, want)
-Delete(conn, id)
-Find(conn, key) -> id
+Observe(id) -> { spec, status, ready }
+Create(key, want) -> id
+Update(id, want)
+Delete(id)
+Find(key) -> id
 ```
 
-The engine owns queueing, leases, retries, rate limits, diffs and drift. Providers run as sandboxed subprocesses of `everyctl` (local/bootstrap) or `everyd --role=worker` and never watch desired state directly.
+Operators never watch desired state independently and act on their own, so they cannot bypass plans, RBAC or crash safety.
 
 ## Security model
 
-- **Transport & sign-in:** TLS on API and PostgreSQL. Humans and CI authenticate via OIDC (`EVERYD_OIDC_ISSUER`, `EVERYD_OIDC_CLIENT_ID`); no static API tokens. `everyd` refuses to bind a non-localhost address without OIDC and TLS. `EVERYD_FIRST_ADMIN` bootstraps the initial admin and is ignored once any admin exists.
-- **Worker isolation:** Workers authenticate outbound via mTLS or OIDC workload identity, are restricted to explicit `Connection`s, have no PostgreSQL credentials, and cannot commit after lease expiry.
-- **RBAC:** Deny-by-default (`viewer` reads, `editor` plans/applies in bound namespaces, `admin` manages global kinds, `Connection`s and `RoleBinding`s). Nobody can grant more permissions than they hold.
-- **Secrets:** Manifests store `secretRef:` pointers only, resolved by the executing worker right before an API call. Sensitive outputs/fields are encrypted at rest and never printed in plans or audit logs.
+- **Transport & sign-in:** TLS on API and PostgreSQL. Humans, CI and operators authenticate via OIDC (or mTLS for operators); no static API tokens. `everyd` refuses to bind a non-localhost address without OIDC and TLS. `EVERYD_FIRST_ADMIN` bootstraps the initial admin and is ignored once any admin exists.
+- **Unified RBAC:** Deny-by-default for both users and operators. Users get `get`/`plan`/`apply` via `RoleBinding`; operators get `lease` scoped to the exact `kinds` and namespaces (by name or label `match`) they serve. Only admins can manage `Namespace`s and `scope: global` RBAC, and nobody can grant more than they hold.
+- **Zero external credentials in core:** `everyd` never stores cloud or SaaS credentials. Each operator uses its own runtime identity inside its own network/account and has no PostgreSQL access.
+- **Sensitive fields:** Outputs/fields marked `sensitive: true` (e.g. a generated DB URL) are encrypted at rest in PostgreSQL and redacted from plans, logs and history.
 - **Self-protection:** Bootstrapped cluster databases carry `onDelete: retain`. Uninstalling `everyd` or `everyctl` never deletes managed external resources.
