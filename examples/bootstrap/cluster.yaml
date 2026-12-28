@@ -8,10 +8,9 @@ metadata:
     site: core
 ---
 apiVersion: core.everyd.dev/v1
-kind: RoleBinding
+kind: ClusterRoleBinding
 metadata:
   name: platform-admins
-  scope: global
 spec:
   subjects:
     - group:platform@acme.com
@@ -19,10 +18,9 @@ spec:
 ---
 # Operators authenticate like any other RBAC subject and can only lease their authorized kinds & namespaces.
 apiVersion: core.everyd.dev/v1
-kind: Role
+kind: ClusterRole
 metadata:
   name: aws-operator
-  scope: global
 spec:
   rules:
     - kinds:
@@ -31,10 +29,9 @@ spec:
         - lease
 ---
 apiVersion: core.everyd.dev/v1
-kind: RoleBinding
+kind: ClusterRoleBinding
 metadata:
   name: aws-operator
-  scope: global
 spec:
   subjects:
     - spiffe://acme.com/ns/everyd-system/sa/aws-operator
@@ -44,10 +41,9 @@ spec:
       site: core
 ---
 apiVersion: core.everyd.dev/v1
-kind: Role
+kind: ClusterRole
 metadata:
   name: k8s-operator
-  scope: global
 spec:
   rules:
     - kinds:
@@ -57,10 +53,9 @@ spec:
         - lease
 ---
 apiVersion: core.everyd.dev/v1
-kind: RoleBinding
+kind: ClusterRoleBinding
 metadata:
   name: k8s-operator-core
-  scope: global
 spec:
   subjects:
     - spiffe://acme.com/ns/everyd-system/sa/k8s-operator
@@ -74,6 +69,7 @@ kind: RdsInstance
 metadata:
   name: everyd
   onDelete: retain                # never delete the control plane's own database
+  approval: onDrift               # pause and emit a pending Change if drifted externally
 spec:
   region: us-east-1
   engine: postgres
@@ -88,7 +84,6 @@ metadata:
   name: everyd
   dependsOn:
     - RdsInstance/everyd
-  enforce: all
 spec:
   replicas: 2
   image: ghcr.io/everyd/everyd:0.1.0
@@ -118,7 +113,6 @@ metadata:
   name: aws-operator
   dependsOn:
     - Service/everyd
-  enforce: all
 spec:
   replicas: 1
   image: ghcr.io/everyd/aws-operator:0.1.0
@@ -132,7 +126,6 @@ metadata:
   name: k8s-operator
   dependsOn:
     - Service/everyd
-  enforce: all
 spec:
   replicas: 1
   image: ghcr.io/everyd/k8s-operator:0.1.0

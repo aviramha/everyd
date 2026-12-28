@@ -4,16 +4,16 @@ Three milestones to reach a secure, bootstrapped, distributed `everyd` cluster. 
 
 | | Milestone | Done when |
 |---|---|---|
-| 1 | **Local engine & crash-safe loop.** Run `everyctl --local` with a Docker operator: declare a container, plan, apply, detect/revert drift via `watch` | Killing `everyctl` at any point during create/update/delete never loses the container or creates a duplicate |
-| 2 | **Secure distributed server.** Run HA `everyd` replicas over private PostgreSQL with TLS, OIDC, RBAC (`Namespace`, `Role`, `RoleBinding`), encrypted sensitive fields, and outbound-only distributed operators scoped by RBAC | Under load, API restarts and operator disconnects, no change is missed, applied out of order, or executed by an unauthorized/expired operator |
+| 1 | **Local engine & `Change` loop.** Run `everyctl --local` with a Docker operator: declare a container, apply, observe drift as `Change` resources, approve destructive changes | Killing `everyctl` at any point during create/update/delete never loses the container or creates a duplicate |
+| 2 | **Secure distributed server.** Run HA `everyd` replicas over private PostgreSQL (partial unique index, dependency-aware `SKIP LOCKED`, `lease_epoch` + `hash` CAS) with TLS, OIDC, RBAC, encrypted sensitive fields, and outbound-only distributed operators | Under load, API restarts and operator disconnects, no `Change` is missed, executed out of dependency order, or committed by an expired/unauthorized operator |
 | 3 | **Self-bootstrapped cluster.** Run `everyctl bootstrap ./cluster` to place PostgreSQL (`onDelete: retain`), `everyd`, and initial operators, then adopt via normal `apply` + `Find(key)` | A fresh cluster bootstraps in one command, survives a mid-bootstrap crash via adoption, and reconciles its own compute afterward |
 
 ## After MVP
 
 Iterated on top of this foundation — design notes preserved in [FUTURE.md](FUTURE.md):
 
-1. SaaS drift control (`import`, `drift accept/revert`, drift circuit-breaker)
-2. Governance (`Policy` for approvals + drift, human & AI/webhook `Reviewer`)
+1. Governance as `Change` operators (`ClusterPolicy`/`Policy`, human & AI/webhook reviewers, Slack/GitHub bots)
+2. SaaS onboarding (`import`, drift-to-PR operator, drift circuit-breaker)
 3. Packaging & releases (signed OCI `Package`, `Installation`, `Pipeline`)
 4. Simplified CRDs (`Definition`), workload `connects`, Terraform provider adapter, previews
 
