@@ -23,8 +23,7 @@ const MAX_READINESS_POLLS: usize = 30;
 pub struct RuntimeConfig {
     pub database_url_override: Option<String>,
     pub kms_key_override: Option<String>,
-    pub pqc_public_key_override: Option<String>,
-    pub pqc_secret_key: Option<String>,
+    pub encryption_key: Option<String>,
     pub actor: String,
 }
 
@@ -61,22 +60,13 @@ impl Engine {
         let store = Store::connect(&resolved.postgres_url).await?;
         store.migrate().await?;
 
-        let pqc_public_key = self
-            .cfg
-            .pqc_public_key_override
-            .clone()
-            .or_else(|| folder.config.pqc_public_key.clone());
         let kms_key = self
             .cfg
             .kms_key_override
             .clone()
             .or_else(|| folder.config.kms_key.clone());
-        let encryptor = Encryptor::from_config(
-            pqc_public_key,
-            self.cfg.pqc_secret_key.clone(),
-            kms_key,
-            self.gcp.clone(),
-        )?;
+        let encryptor =
+            Encryptor::from_config(kms_key, self.cfg.encryption_key.clone(), self.gcp.clone())?;
         Ok((store, encryptor))
     }
 
@@ -220,17 +210,26 @@ impl Engine {
             let schema = op.schema();
 
             // Observe live state (adopting by Find(key) if external_id not yet recorded).
+            // Read-only `--propose` runs never touch or overwrite encrypted sensitive fields.
             let (ext_id, observed) = observe_or_find(op.as_ref(), &stored).await?;
             if let Some(obs) = &observed {
-                let enc_status = encryptor
-                    .encrypt_sensitive(&obs.status, &schema.sensitive_fields)
-                    .await?;
+                let stored_status = if args.apply {
+                    encryptor
+                        .encrypt_sensitive(&obs.status, &schema.sensitive_fields)
+                        .await?
+                } else {
+                    Encryptor::strip_or_preserve_sensitive(
+                        &obs.status,
+                        &stored.status,
+                        &schema.sensitive_fields,
+                    )
+                };
                 store
                     .record_observation(
                         &stored,
                         ext_id.as_deref(),
                         Some(&obs.spec),
-                        &enc_status,
+                        &stored_status,
                         obs.ready,
                     )
                     .await?;

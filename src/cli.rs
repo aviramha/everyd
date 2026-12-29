@@ -17,13 +17,9 @@ pub struct Cli {
     #[arg(long, env = "EVERYD_KMS_KEY", global = true)]
     pub kms_key: Option<String>,
 
-    /// Base64-encoded FIPS 203 ML-KEM-1024 public encapsulation key (encrypt-only, safe for PR propose CI).
-    #[arg(long, env = "EVERYD_PQC_PUBLIC_KEY", global = true)]
-    pub pqc_public_key: Option<String>,
-
-    /// Base64-encoded 64-byte FIPS 203 ML-KEM-1024 decapsulation seed (encrypt + decrypt, for apply CI).
-    #[arg(long, env = "EVERYD_PQC_SECRET_KEY", global = true)]
-    pub pqc_secret_key: Option<String>,
+    /// Base64-encoded 32-byte local key for AES-256-GCM envelope encryption when Cloud KMS is not configured.
+    #[arg(long, env = "EVERYD_ENCRYPTION_KEY", global = true)]
+    pub encryption_key: Option<String>,
 
     /// Actor recorded in Change audit columns.
     #[arg(long, env = "EVERYD_ACTOR", global = true)]
@@ -51,8 +47,6 @@ pub enum Command {
     Get(GetArgs),
     /// Propose destructive `delete` Changes for all resources owned by a folder (respecting `onDelete: retain`).
     Destroy(DirArgs),
-    /// Generate a post-quantum FIPS 203 ML-KEM-1024 keypair for encrypting sensitive state fields.
-    Keygen,
 }
 
 #[derive(Debug, Args)]
