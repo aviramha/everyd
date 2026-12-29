@@ -63,6 +63,14 @@ pub trait Operator: Send + Sync {
     ) -> BoxFuture<'a, Result<String, OperatorError>>;
 }
 
+#[derive(Deserialize)]
+struct RpcResp {
+    ok: bool,
+    not_found: Option<bool>,
+    result: Option<Value>,
+    error: Option<String>,
+}
+
 /// Runs an external operator binary as a local subprocess speaking newline-delimited JSON over stdio.
 pub struct SubprocessOperator {
     binary: PathBuf,
@@ -122,13 +130,6 @@ impl SubprocessOperator {
 
         let _ = child.wait().await;
 
-        #[derive(Deserialize)]
-        struct RpcResp {
-            ok: bool,
-            not_found: Option<bool>,
-            result: Option<Value>,
-            error: Option<String>,
-        }
         let parsed: RpcResp = serde_json::from_str(&resp_line)
             .map_err(|e| OperatorError::Failed(format!("invalid operator JSON response: {e}")))?;
 

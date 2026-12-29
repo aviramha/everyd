@@ -3,10 +3,10 @@ use crate::model::{
     StoredChange, StoredResource,
 };
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, Row, Transaction, postgres::PgPoolOptions};
 use std::collections::BTreeSet;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -847,7 +847,7 @@ fn decode_resource(row: &sqlx::postgres::PgRow) -> Result<StoredResource> {
         ready: row.get("ready"),
         generation: row.get("generation"),
         revision: row.get("revision"),
-        last_observed_at: row.get::<Option<DateTime<Utc>>, _>("last_observed_at"),
+        last_observed_at: row.get::<Option<OffsetDateTime>, _>("last_observed_at"),
     })
 }
 

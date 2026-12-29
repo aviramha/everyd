@@ -1,7 +1,7 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 pub const CORE_API_VERSION: &str = "core.everyd.dev/v1";
@@ -108,7 +108,8 @@ pub struct StoredResource {
     pub ready: bool,
     pub generation: i64,
     pub revision: i64,
-    pub last_observed_at: Option<DateTime<Utc>>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_observed_at: Option<OffsetDateTime>,
 }
 
 impl StoredResource {
@@ -234,7 +235,8 @@ pub struct StoredChange {
     pub actor: String,
     pub approved_by: Option<String>,
     pub error: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 }
 
 /// Static schema hints provided by operators for destructive/sensitive field detection.

@@ -26,6 +26,12 @@ impl CloudSqlOperator {
 }
 
 #[derive(Deserialize)]
+struct SqlListResp {
+    #[serde(default)]
+    items: Vec<SqlInstanceResp>,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SqlInstanceResp {
     name: String,
@@ -381,12 +387,7 @@ impl Operator for CloudSqlOperator {
                 )));
             }
 
-            #[derive(Deserialize)]
-            struct ListResp {
-                #[serde(default)]
-                items: Vec<SqlInstanceResp>,
-            }
-            let list: ListResp = resp
+            let list: SqlListResp = resp
                 .json()
                 .await
                 .map_err(|e| OperatorError::Failed(e.to_string()))?;

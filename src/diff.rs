@@ -73,40 +73,35 @@ fn collect_declared_diffs(
     out: &mut Map<String, Value>,
     requires_replace: &mut bool,
 ) {
-    match (desired, observed) {
-        (Value::Object(d_map), Value::Object(o_map)) => {
-            for (k, d_val) in d_map {
-                let path = format!("{prefix}.{k}");
-                match o_map.get(k) {
-                    Some(o_val) => collect_declared_diffs(
-                        &path,
-                        d_val,
-                        o_val,
-                        replace_fields,
-                        sensitive_fields,
-                        out,
-                        requires_replace,
-                    ),
-                    None => {
-                        if is_path_match(&path, replace_fields) {
-                            *requires_replace = true;
-                        }
-                        let shown = format_value(&path, d_val, sensitive_fields);
-                        out.insert(path, Value::String(format!("<unset> -> {shown}")));
+    if let (Value::Object(d_map), Value::Object(o_map)) = (desired, observed) {
+        for (k, d_val) in d_map {
+            let path = format!("{prefix}.{k}");
+            match o_map.get(k) {
+                Some(o_val) => collect_declared_diffs(
+                    &path,
+                    d_val,
+                    o_val,
+                    replace_fields,
+                    sensitive_fields,
+                    out,
+                    requires_replace,
+                ),
+                None => {
+                    if is_path_match(&path, replace_fields) {
+                        *requires_replace = true;
                     }
+                    let shown = format_value(&path, d_val, sensitive_fields);
+                    out.insert(path, Value::String(format!("<unset> -> {shown}")));
                 }
             }
         }
-        _ => {
-            if desired != observed {
-                if is_path_match(prefix, replace_fields) {
-                    *requires_replace = true;
-                }
-                let from = format_value(prefix, observed, sensitive_fields);
-                let to = format_value(prefix, desired, sensitive_fields);
-                out.insert(prefix.to_string(), Value::String(format!("{from} -> {to}")));
-            }
+    } else if desired != observed {
+        if is_path_match(prefix, replace_fields) {
+            *requires_replace = true;
         }
+        let from = format_value(prefix, observed, sensitive_fields);
+        let to = format_value(prefix, desired, sensitive_fields);
+        out.insert(prefix.to_string(), Value::String(format!("{from} -> {to}")));
     }
 }
 

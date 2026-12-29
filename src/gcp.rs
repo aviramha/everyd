@@ -17,6 +17,51 @@ pub struct ResolvedDatabase {
     pub display_name: String,
 }
 
+#[derive(Deserialize)]
+struct TokenResp {
+    access_token: String,
+}
+
+#[derive(Deserialize)]
+struct TokenInfo {
+    email: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SqlIpAddr {
+    ip_address: String,
+    #[serde(rename = "type")]
+    ip_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SqlInstanceIps {
+    #[serde(default)]
+    ip_addresses: Vec<SqlIpAddr>,
+}
+
+#[derive(Serialize)]
+struct KmsEncryptReq {
+    plaintext: String,
+}
+
+#[derive(Deserialize)]
+struct KmsEncryptResp {
+    ciphertext: String,
+}
+
+#[derive(Serialize)]
+struct KmsDecryptReq<'a> {
+    ciphertext: &'a str,
+}
+
+#[derive(Deserialize)]
+struct KmsDecryptResp {
+    plaintext: String,
+}
+
 #[derive(Clone)]
 pub struct GcpAuth {
     client: Client,
@@ -41,7 +86,7 @@ impl GcpAuth {
         &self.client
     }
 
-    /// Obtains a short-lived Google OAuth2 access token from:
+    /// Obtains a short-lived Google `OAuth2` access token from:
     /// 1. `GOOGLE_OAUTH_ACCESS_TOKEN` (CI/WIF exported token),
     /// 2. `gcloud auth application-default print-access-token` / `gcloud auth print-access-token` (laptop ADC or `google-github-actions/auth`),
     /// 3. GCP GCE/GKE metadata server.
@@ -81,10 +126,6 @@ impl GcpAuth {
             );
         }
 
-        #[derive(Deserialize)]
-        struct TokenResp {
-            access_token: String,
-        }
         let body: TokenResp = resp.json().await?;
         Ok(body.access_token)
     }
@@ -103,16 +144,10 @@ impl GcpAuth {
         );
         if let Ok(resp) = self.client.get(&tokeninfo_url).send().await
             && resp.status().is_success()
+            && let Ok(info) = resp.json::<TokenInfo>().await
+            && let Some(email) = info.email
         {
-            #[derive(Deserialize)]
-            struct TokenInfo {
-                email: Option<String>,
-            }
-            if let Ok(info) = resp.json::<TokenInfo>().await
-                && let Some(email) = info.email
-            {
-                return Ok(normalize_cloudsql_iam_user(&email));
-            }
+            return Ok(normalize_cloudsql_iam_user(&email));
         }
 
         if let Ok(resp) = self
@@ -135,7 +170,7 @@ impl GcpAuth {
     }
 
     /// Resolves a canonical `cloudsql://<project>:<region>:<instance>/<db>?auth=gcp-iam` URL into
-    /// a TLS PostgreSQL connection URL authenticated with a short-lived IAM OAuth2 token.
+    /// a TLS PostgreSQL connection URL authenticated with a short-lived IAM `OAuth2` token.
     pub async fn resolve_cloudsql_url(&self, raw: &str) -> Result<ResolvedDatabase> {
         let parsed = Url::parse(raw).with_context(|| format!("invalid database URL `{raw}`"))?;
         if parsed.scheme() != "cloudsql" {
@@ -212,21 +247,7 @@ impl GcpAuth {
             bail!("Cloud SQL Admin API returned {status} for {project}/{instance}: {text}");
         }
 
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct IpAddr {
-            ip_address: String,
-            #[serde(rename = "type")]
-            ip_type: Option<String>,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct InstanceResp {
-            #[serde(default)]
-            ip_addresses: Vec<IpAddr>,
-        }
-
-        let info: InstanceResp = resp.json().await?;
+        let info: SqlInstanceIps = resp.json().await?;
         info.ip_addresses
             .iter()
             .find(|ip| ip.ip_type.as_deref() == Some("PRIVATE"))
@@ -241,19 +262,11 @@ impl GcpAuth {
     pub async fn kms_encrypt(&self, kms_key: &str, plaintext: &[u8]) -> Result<String> {
         let token = self.access_token().await?;
         let url = format!("https://cloudkms.googleapis.com/v1/{kms_key}:encrypt");
-        #[derive(Serialize)]
-        struct Req {
-            plaintext: String,
-        }
-        #[derive(Deserialize)]
-        struct Resp {
-            ciphertext: String,
-        }
         let resp = self
             .client
             .post(&url)
             .bearer_auth(&token)
-            .json(&Req {
+            .json(&KmsEncryptReq {
                 plaintext: B64.encode(plaintext),
             })
             .send()
@@ -264,7 +277,7 @@ impl GcpAuth {
             let body = resp.text().await.unwrap_or_default();
             bail!("Cloud KMS encrypt failed ({status}): {body}");
         }
-        let out: Resp = resp.json().await?;
+        let out: KmsEncryptResp = resp.json().await?;
         Ok(out.ciphertext)
     }
 
@@ -272,19 +285,11 @@ impl GcpAuth {
     pub async fn kms_decrypt(&self, kms_key: &str, ciphertext_b64: &str) -> Result<Vec<u8>> {
         let token = self.access_token().await?;
         let url = format!("https://cloudkms.googleapis.com/v1/{kms_key}:decrypt");
-        #[derive(Serialize)]
-        struct Req<'a> {
-            ciphertext: &'a str,
-        }
-        #[derive(Deserialize)]
-        struct Resp {
-            plaintext: String,
-        }
         let resp = self
             .client
             .post(&url)
             .bearer_auth(&token)
-            .json(&Req {
+            .json(&KmsDecryptReq {
                 ciphertext: ciphertext_b64,
             })
             .send()
@@ -295,7 +300,7 @@ impl GcpAuth {
             let body = resp.text().await.unwrap_or_default();
             bail!("Cloud KMS decrypt failed ({status}): {body}");
         }
-        let out: Resp = resp.json().await?;
+        let out: KmsDecryptResp = resp.json().await?;
         B64.decode(out.plaintext)
             .context("invalid base64 plaintext returned by Cloud KMS")
     }
