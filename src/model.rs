@@ -12,6 +12,7 @@ pub struct FolderConfig {
     pub name: String,
     pub namespace: Option<String>,
     pub kms_key: Option<String>,
+    pub pqc_public_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

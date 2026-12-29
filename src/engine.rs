@@ -23,7 +23,8 @@ const MAX_READINESS_POLLS: usize = 30;
 pub struct RuntimeConfig {
     pub database_url_override: Option<String>,
     pub kms_key_override: Option<String>,
-    pub encryption_key: Option<String>,
+    pub pqc_public_key_override: Option<String>,
+    pub pqc_secret_key: Option<String>,
     pub actor: String,
 }
 
@@ -60,13 +61,22 @@ impl Engine {
         let store = Store::connect(&resolved.postgres_url).await?;
         store.migrate().await?;
 
+        let pqc_public_key = self
+            .cfg
+            .pqc_public_key_override
+            .clone()
+            .or_else(|| folder.config.pqc_public_key.clone());
         let kms_key = self
             .cfg
             .kms_key_override
             .clone()
             .or_else(|| folder.config.kms_key.clone());
-        let encryptor =
-            Encryptor::from_config(kms_key, self.cfg.encryption_key.clone(), self.gcp.clone())?;
+        let encryptor = Encryptor::from_config(
+            pqc_public_key,
+            self.cfg.pqc_secret_key.clone(),
+            kms_key,
+            self.gcp.clone(),
+        )?;
         Ok((store, encryptor))
     }
 

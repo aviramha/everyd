@@ -1,6 +1,6 @@
 use crate::model::{ChangeAction, KindSchema};
 use serde_json::{Map, Value};
-use sha2::{Digest as _, Sha256};
+use sha2::{Digest as _, Sha384};
 use std::collections::BTreeMap;
 
 pub const REDACTED: &str = "<redacted>";
@@ -137,7 +137,8 @@ fn is_path_match(path: &str, patterns: &[String]) -> bool {
         .any(|p| p == path || path.strip_prefix("spec.").is_some_and(|s| s == p))
 }
 
-/// Deterministic SHA-256 hash binding a Change to exact target, action, spec, proposedSpec, and observed state.
+/// Deterministic SHA-384 hash (192-bit post-quantum security) binding a Change to exact target,
+/// action, spec, proposedSpec, and observed state.
 #[must_use]
 pub fn compute_change_hash(
     target_ref: &str,
@@ -156,8 +157,8 @@ pub fn compute_change_hash(
         "observed": observed.map(canonicalize),
     });
     let encoded = serde_json::to_vec(&payload).unwrap_or_default();
-    let digest = Sha256::digest(&encoded);
-    format!("sha256:{}", hex::encode(digest))
+    let digest = Sha384::digest(&encoded);
+    format!("sha384:{}", hex::encode(digest))
 }
 
 fn canonicalize(val: &Value) -> Value {
