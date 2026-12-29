@@ -1,0 +1,10 @@
+[files]
+extend-exclude = ["Cargo.lock", "migrations/"]
+
+[default.extend-words]
+everyd = "everyd"
+everyctl = "everyctl"
+cloudsql = "cloudsql"
+rustls = "rustls"
+sqlx = "sqlx"
+zizmor = "zizmor"
