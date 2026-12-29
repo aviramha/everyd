@@ -1,5 +1,6 @@
 # Copy to .github/workflows/everyd.yaml
-# Zero static secrets: GitHub OIDC -> GCP Workload Identity Federation -> Cloud SQL IAM DB auth.
+# Zero static secrets or DB URLs: everyctl resolves the Cloud SQL stateStore directly from resources.yaml
+# and authenticates via GitHub OIDC -> GCP Workload Identity Federation -> Cloud SQL IAM DB auth.
 name: everyd
 on:
   pull_request:
@@ -12,9 +13,6 @@ permissions:
   contents: read
   id-token: write                 # GitHub OIDC JWT exchanged via GCP WIF
   pull-requests: write            # posts proposed Changes on PRs
-env:
-  EVERYD_DATABASE_URL: cloudsql://acme-platform:us-central1:everyd-state/everyd?auth=gcp-iam
-  EVERYD_KMS_KEY: projects/acme-platform/locations/us-central1/keyRings/everyd/cryptoKeys/state
 jobs:
   propose:
     if: github.event_name != 'push'

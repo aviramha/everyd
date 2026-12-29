@@ -6,8 +6,8 @@ A control plane for anything. You declare desired state; Everyd reads live state
 
 ## v1 scope
 
-1. **Bootstrap PostgreSQL (`everyctl bootstrap`):** run once from your machine to provision the PostgreSQL database declared in your manifests (`onDelete: retain`), initialize Everyd's schema, and adopt that PostgreSQL resource into itself via `Find(key)`.
-2. **One-shot CI runs (`everyctl sync`):** CI connects directly to that bootstrapped PostgreSQL over TLS — `--propose` on PRs and scheduled drift checks, `--apply` on merge — running local operator subprocesses with CI's native OIDC/env credentials.
+1. **Canonical state store (`everyctl bootstrap` & `sync`):** declare the PostgreSQL database once in your manifests (`stateStore: true`, `onDelete: retain`). Running `everyctl bootstrap` from your machine provisions it, initializes the schema, and adopts it via `Find(key)`. Every subsequent laptop or CI run reads the **exact same manifest** to locate and connect to it over OIDC/IAM — no DB URL or password to copy into CI.
+2. **One-shot CI runs (`everyctl sync`):** CI authenticates via OIDC (GitHub WIF -> Cloud SQL IAM auth) and runs `--propose` on PRs/cron and `--apply` on merge, using local operator subprocesses with CI's native credentials.
 3. **First-class `Change` in PostgreSQL:** unifies `plan`, `drift`, `approve`, and audit history into one resource. Partial unique index, dependency-aware `SKIP LOCKED`, and `lease_epoch` + `hash` CAS make overlapping CI runs safe without a server.
 4. **Minimal core:** just 2 v1 core kinds (`Namespace`, `Change`), 5-call crash-safe operators, zero API server, and zero stored cloud keys.
 

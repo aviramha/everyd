@@ -20,15 +20,18 @@ Minimal design for v1: a **one-shot CLI/CI engine backed directly by PostgreSQL*
 
 ## Bootstrap PostgreSQL and one-shot sync
 
-### 1. Bootstrap from your machine (once)
+### 1. Canonical state store (`bootstrap` & `sync` read the same manifest)
 
-```console
-$ everyctl bootstrap ./examples/ci
-```
+One `stateStore: true` resource in your manifests (e.g. `CloudSqlInstance/everyd-state` in [examples/ci/resources.yaml](examples/ci/resources.yaml)) is the single source of truth for **both** provisioning the database and connecting to it — no manual `EVERYD_DATABASE_URL` handoff to CI:
 
-1. `everyctl` finds the state database resource marked `metadata.stateStore: true` (and `onDelete: retain`, e.g. `CloudSqlInstance/everyd-state`) and provisions it using a local operator with your machine's native identity (e.g. Google ADC via `gcloud auth application-default login`).
-2. Once PostgreSQL is ready, `everyctl` connects directly to it using short-lived IAM auth over TLS, runs schema migrations, and adopts `CloudSqlInstance/everyd-state` (plus its IAM users and WIF bindings) into PostgreSQL via `Find(key)` — leaving no local state behind.
-3. Point CI at the bootstrapped instance (no static DB password needed). From then on, CI manages both your resources and the PostgreSQL instance itself. If your laptop dies mid-bootstrap, rerunning adopts the database via `Find(key)`.
+- **Bootstrap (once, from your machine):**
+  ```console
+  $ everyctl bootstrap ./examples/ci
+  ```
+  1. Finds the resource marked `metadata.stateStore: true` (`onDelete: retain`) and provisions it (along with its IAM users and WIF bindings) using your machine's native identity (Google ADC).
+  2. Derives its canonical connection address directly from the resource (for Cloud SQL: `cloudsql://<project>:<region>:<name>/everyd?auth=gcp-iam`, resolved via the Cloud SQL Connector using IAM — or via `Find(key)` for non-deterministic endpoints), runs schema migrations, and adopts the bootstrapped resources into PostgreSQL.
+  3. If your laptop dies mid-bootstrap, rerunning adopts existing objects via `Find(key)`.
+- **Connect (every subsequent laptop or CI run):** `everyctl sync ./examples/ci` reads the exact same `stateStore: true` manifest (and `kmsKey` in `everyd.yaml`), resolves the database endpoint automatically, and authenticates with ambient OIDC/ADC (`EVERYD_DATABASE_URL` is only needed as an optional override).
 
 ### 2. One-shot sync from CI (`everyctl sync`)
 
@@ -138,7 +141,7 @@ Find(key) -> id
 ## Security model (v1)
 
 - **Zero stored passwords or cloud keys (Google Cloud SQL + OIDC):**
-  - **Connection & transport:** `everyctl` connects via `EVERYD_DATABASE_URL="cloudsql://project:region:everyd-state/everyd?auth=gcp-iam"` using the Cloud SQL Connector protocol (IAM-gated ephemeral TLS client certs — no open `0.0.0.0/0` port 5432 needed, or Private IP when runners sit in the VPC) and Cloud SQL IAM DB authentication (`cloudsql.iam_authentication = on`, short-lived ~1h OAuth2 token instead of a static password).
+  - **Canonical connection & transport:** `everyctl` derives `cloudsql://<project>:<region>:<name>/everyd?auth=gcp-iam` straight from the `stateStore: true` `CloudSqlInstance` manifest (no DB URL to copy into CI) and connects via the Cloud SQL Connector protocol (IAM-gated ephemeral TLS client certs — no open `0.0.0.0/0` port 5432 needed, or Private IP when runners sit in the VPC) with Cloud SQL IAM DB authentication (`cloudsql.iam_authentication = on`, short-lived ~1h OAuth2 token instead of a static password).
   - **Laptop bootstrap / manual approvals:** uses your Google Workspace identity via ADC (`gcloud auth application-default login`); PostgreSQL sees your IAM user directly for audit trails.
   - **CI via Workload Identity Federation (WIF):** GitHub Actions exchanges its short-lived OIDC JWT (`id-token: write`) via GCP STS to impersonate a GCP Service Account mapped to a PostgreSQL IAM user — zero secrets in GitHub Secrets.
   - **Split PR vs. `main` trust boundary (enforced by GCP WIF + PostgreSQL roles):**
