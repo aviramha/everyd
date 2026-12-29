@@ -14,22 +14,24 @@ A control plane for anything. You declare desired state; Everyd reads live state
 ## What it looks like
 
 ```console
-# 1. Once from your machine: provision PostgreSQL and adopt it into itself
+# 1. Once from your machine (uses Google ADC): provision Cloud SQL + IAM/WIF, adopt into itself
 $ everyctl bootstrap ./examples/ci
-+ RdsInstance/everyd-state   onDelete: retain
++ CloudSqlInstance/everyd-state   onDelete: retain, iamAuth: true
++ WorkloadIdentityBinding/ci-propose
++ WorkloadIdentityBinding/ci-apply
 Initializing schema and adopting into everyd-state... done.
 
-# 2. From CI on every PR (or hourly drift cron): observe everything and propose Changes
+# 2. From CI on every PR (or hourly drift cron, via GitHub OIDC -> GCP WIF): observe & propose
 $ everyctl sync --propose ./examples/ci
-NAME              TARGET               REASON   ACTION    DECISION   PHASE
-rds-orders-0001   RdsInstance/orders   apply    replace   pending    waiting (destructive)
-api-0002          Deployment/api       apply    update    pending    waiting
+NAME              TARGET                    REASON   ACTION    DECISION   PHASE
+orders-0001       CloudSqlInstance/orders   apply    replace   pending    waiting (destructive)
+api-0002          Deployment/api            apply    update    pending    waiting
 
 # 3. Approve any destructive Change by its exact hash, then apply on merge
-$ everyctl approve Change/rds-orders-0001 --hash sha256:9f2c...
+$ everyctl approve Change/orders-0001 --hash sha256:9f2c...
 $ everyctl sync --apply ./examples/ci
-RdsInstance/orders   applied (ready)
-Deployment/api       applied (ready)
+CloudSqlInstance/orders   applied (ready)
+Deployment/api            applied (ready)
 ```
 
 ## Components (v1)

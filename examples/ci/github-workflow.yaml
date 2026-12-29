@@ -1,5 +1,5 @@
 # Copy to .github/workflows/everyd.yaml
-# v1 runs everyctl as a one-shot job in CI — no always-on everyd server required.
+# Zero static secrets: GitHub OIDC -> GCP Workload Identity Federation -> Cloud SQL IAM DB auth.
 name: everyd
 on:
   pull_request:
@@ -10,20 +10,32 @@ on:
     - cron: "0 * * * *"           # hourly one-shot drift check
 permissions:
   contents: read
-  id-token: write                 # short-lived AWS/cloud OIDC; no static cloud keys
+  id-token: write                 # GitHub OIDC JWT exchanged via GCP WIF
   pull-requests: write            # posts proposed Changes on PRs
+env:
+  EVERYD_DATABASE_URL: cloudsql://acme-platform:us-central1:everyd-state/everyd?auth=gcp-iam
+  EVERYD_KMS_KEY: projects/acme-platform/locations/us-central1/keyRings/everyd/cryptoKeys/state
 jobs:
-  sync:
+  propose:
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
-    env:
-      EVERYD_DATABASE_URL: ${{ secrets.EVERYD_DATABASE_URL }}
-      EVERYD_KMS_KEY_ARN: ${{ vars.EVERYD_KMS_KEY_ARN }}
     steps:
       - uses: actions/checkout@v6
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: everyd-ci-propose@acme-platform.iam.gserviceaccount.com
       - uses: everyd/setup-everyctl@v1
-      - name: Propose changes (PR or scheduled drift check)
-        if: github.event_name != 'push'
-        run: everyctl sync --propose --comment ./examples/ci
-      - name: Apply approved changes (on merge)
-        if: github.event_name == 'push'
-        run: everyctl sync --apply ./examples/ci
+      - run: everyctl sync --propose --comment ./examples/ci
+
+  apply:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: everyd-ci-apply@acme-platform.iam.gserviceaccount.com
+      - uses: everyd/setup-everyctl@v1
+      - run: everyctl sync --apply ./examples/ci

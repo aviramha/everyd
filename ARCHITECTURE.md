@@ -26,9 +26,9 @@ Minimal design for v1: a **one-shot CLI/CI engine backed directly by PostgreSQL*
 $ everyctl bootstrap ./examples/ci
 ```
 
-1. `everyctl` finds the state database resource marked `metadata.stateStore: true` (and `onDelete: retain`, e.g. `RdsInstance/everyd-state`) and provisions it using a local operator with your machine's credentials (e.g. `AWS_PROFILE`).
-2. Once PostgreSQL is ready, `everyctl` connects directly to it over TLS, runs schema migrations, and adopts `RdsInstance/everyd-state` into that PostgreSQL via `Find(key)` — leaving no local state behind.
-3. Point CI's `EVERYD_DATABASE_URL` at the bootstrapped PostgreSQL. From then on, CI manages both your resources and the PostgreSQL instance itself. If your laptop dies mid-bootstrap, rerunning adopts the database via `Find(key)`.
+1. `everyctl` finds the state database resource marked `metadata.stateStore: true` (and `onDelete: retain`, e.g. `CloudSqlInstance/everyd-state`) and provisions it using a local operator with your machine's native identity (e.g. Google ADC via `gcloud auth application-default login`).
+2. Once PostgreSQL is ready, `everyctl` connects directly to it using short-lived IAM auth over TLS, runs schema migrations, and adopts `CloudSqlInstance/everyd-state` (plus its IAM users and WIF bindings) into PostgreSQL via `Find(key)` — leaving no local state behind.
+3. Point CI at the bootstrapped instance (no static DB password needed). From then on, CI manages both your resources and the PostgreSQL instance itself. If your laptop dies mid-bootstrap, rerunning adopts the database via `Find(key)`.
 
 ### 2. One-shot sync from CI (`everyctl sync`)
 
@@ -137,7 +137,13 @@ Find(key) -> id
 
 ## Security model (v1)
 
-- **Zero stored cloud keys:** operators inherit the CI runner's short-lived native identity (e.g. GitHub Actions AWS OIDC, workload identity, ephemeral `KUBECONFIG`). Everyd stores no cloud/SaaS credentials.
-- **Encrypted state & TLS:** TLS to PostgreSQL; `sensitive: true` fields (e.g. generated DB URLs) are envelope-encrypted at rest via KMS / `EVERYD_ENCRYPTION_KEY` and never printed in PR comments, `Change` diffs, or CI logs.
+- **Zero stored passwords or cloud keys (Google Cloud SQL + OIDC):**
+  - **Connection & transport:** `everyctl` connects via `EVERYD_DATABASE_URL="cloudsql://project:region:everyd-state/everyd?auth=gcp-iam"` using the Cloud SQL Connector protocol (IAM-gated ephemeral TLS client certs — no open `0.0.0.0/0` port 5432 needed, or Private IP when runners sit in the VPC) and Cloud SQL IAM DB authentication (`cloudsql.iam_authentication = on`, short-lived ~1h OAuth2 token instead of a static password).
+  - **Laptop bootstrap / manual approvals:** uses your Google Workspace identity via ADC (`gcloud auth application-default login`); PostgreSQL sees your IAM user directly for audit trails.
+  - **CI via Workload Identity Federation (WIF):** GitHub Actions exchanges its short-lived OIDC JWT (`id-token: write`) via GCP STS to impersonate a GCP Service Account mapped to a PostgreSQL IAM user — zero secrets in GitHub Secrets.
+  - **Split PR vs. `main` trust boundary (enforced by GCP WIF + PostgreSQL roles):**
+    - `everyd-ci-propose@...` (WIF allows any PR / cron in the repo): read-only cloud IAM + PostgreSQL role limited to updating `status.observed` and upserting `pending` `Change`s (cannot set `decision = 'approved'` or mutate external infra).
+    - `everyd-ci-apply@...` (WIF condition requires `assertion.ref == 'refs/heads/main'`): write cloud IAM + PostgreSQL role allowed to claim and execute approved `Change`s.
+- **Encrypted state:** `sensitive: true` fields (e.g. generated DB URLs) are envelope-encrypted at rest via Cloud KMS (`EVERYD_KMS_KEY`) and never printed in PR comments, `Change` diffs, or CI logs.
 - **Safe concurrency & approvals:** `SKIP LOCKED` + `lease_epoch` prevents concurrent CI runs from racing; destructive `Change`s require explicit approval bound to `hash`; protected resources use `onDelete: retain`.
-- **Git access control:** in v1, repository branch protection and CI environments gate who can merge or approve destructive runs (in v2, `everyd` adds native OIDC + Kubernetes-style RBAC).
+- **Git access control:** in v1, branch protection, WIF claim conditions, and PostgreSQL IAM roles enforce who can propose vs. apply (in v2, `everyd` adds native OIDC + Kubernetes-style RBAC).

@@ -1,5 +1,5 @@
-# 1. Bootstrap PostgreSQL once from your machine: everyctl bootstrap ./examples/ci
-# 2. Point CI's EVERYD_DATABASE_URL at it; CI then runs one-shot sync (see github-workflow.yaml).
+# 1. Once from your machine (Google ADC): everyctl bootstrap ./examples/ci
+# 2. CI connects via GitHub OIDC -> GCP WIF -> Cloud SQL IAM auth (no static passwords; see github-workflow.yaml).
 apiVersion: core.everyd.dev/v1
 kind: Namespace
 metadata:
@@ -8,44 +8,77 @@ metadata:
     team: shop
     env: prod
 ---
-apiVersion: aws.everyd.dev/v1
-kind: RdsInstance
+apiVersion: gcp.everyd.dev/v1
+kind: CloudSqlInstance
 metadata:
   name: everyd-state
   stateStore: true                # provisioned & initialized by `everyctl bootstrap`, then self-managed
   onDelete: retain                # never delete Everyd's own state database
   approval: onDrift
 spec:
-  region: us-east-1
-  engine: postgres
-  version: "17"
-  multiAz: true
-  tls: required
+  project: acme-platform
+  region: us-central1
+  engine: POSTGRES_17
+  highAvailability: true
+  iamAuth: true                   # cloudsql.iam_authentication = on (short-lived OAuth2 tokens)
+  requireSsl: true
+  connectorOnly: true             # no open port 5432; Cloud SQL Connector mTLS (or Private IP) only
+  iamUsers:
+    - principal: group:platform@acme.com
+      role: everyd_admin
+    - principal: serviceAccount:everyd-ci-propose@acme-platform.iam.gserviceaccount.com
+      role: everyd_proposer       # can update status.observed & upsert pending Changes only
+    - principal: serviceAccount:everyd-ci-apply@acme-platform.iam.gserviceaccount.com
+      role: everyd_applier        # can execute approved Changes
 ---
-apiVersion: aws.everyd.dev/v1
-kind: RdsInstance
+# Trusts GitHub Actions OIDC tokens without static keys; splits PR (propose) from main (apply).
+apiVersion: gcp.everyd.dev/v1
+kind: WorkloadIdentityBinding
+metadata:
+  name: ci-propose
+spec:
+  project: acme-platform
+  pool: github-actions
+  issuer: https://token.actions.githubusercontent.com
+  serviceAccount: everyd-ci-propose@acme-platform.iam.gserviceaccount.com
+  condition: assertion.repository == "acme/infra"
+---
+apiVersion: gcp.everyd.dev/v1
+kind: WorkloadIdentityBinding
+metadata:
+  name: ci-apply
+spec:
+  project: acme-platform
+  pool: github-actions
+  issuer: https://token.actions.githubusercontent.com
+  serviceAccount: everyd-ci-apply@acme-platform.iam.gserviceaccount.com
+  condition: assertion.repository == "acme/infra" && assertion.ref == "refs/heads/main"
+---
+apiVersion: gcp.everyd.dev/v1
+kind: CloudSqlInstance
 metadata:
   name: orders
   onDelete: retain
   approval: onDrift
 spec:
-  region: us-east-1
-  engine: postgres
-  version: "17"
-  multiAz: true
-  publicAccess: false
-  tls: required
+  project: acme-platform
+  region: us-central1
+  engine: POSTGRES_17
+  highAvailability: true
+  iamAuth: true
+  requireSsl: true
+  privateNetwork: projects/acme-platform/global/networks/prod
 ---
 apiVersion: kubernetes.everyd.dev/v1
 kind: Deployment
 metadata:
   name: api
   dependsOn:
-    - RdsInstance/orders
+    - CloudSqlInstance/orders
 spec:
   replicas: 4
   image: ghcr.io/acme/shop-api:1.4.0
   port: 8080
   env:
-    DATABASE_URL: ${ref("RdsInstance/orders").status.url}  # sensitive: encrypted in PostgreSQL
+    DATABASE_URL: ${ref("CloudSqlInstance/orders").status.url}  # sensitive: encrypted in PostgreSQL
     PORT: "8080"
