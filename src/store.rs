@@ -3,15 +3,21 @@ use crate::model::{
     StoredChange, StoredResource,
 };
 use anyhow::{Context, Result, bail};
+use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Transaction};
+use rustls::ClientConfig;
+use rustls_platform_verifier::ConfigVerifierExt as _;
 use serde_json::Value;
-use sqlx::{PgPool, Postgres, Row, Transaction, postgres::PgPoolOptions};
 use std::collections::BTreeSet;
 use time::OffsetDateTime;
+use tokio_postgres::{Config as PgConfig, Row};
+use tokio_postgres_rustls::MakeRustlsConnect;
 use uuid::Uuid;
+
+const MIGRATION_001: &str = include_str!("../migrations/001_init.sql");
 
 #[derive(Clone)]
 pub struct Store {
-    pool: PgPool,
+    pool: Pool,
 }
 
 pub struct UpsertChangeInput<'a> {
@@ -31,29 +37,51 @@ pub struct UpsertChangeInput<'a> {
 
 impl Store {
     pub async fn connect(database_url: &str) -> Result<Self> {
-        let pool = PgPoolOptions::new()
-            .max_connections(10)
-            .connect(database_url)
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let tls_config = ClientConfig::with_platform_verifier()
+            .context("failed to configure rustls platform verifier")?;
+        let tls = MakeRustlsConnect::new(tls_config);
+
+        let pg_config: PgConfig = database_url
+            .parse()
+            .context("invalid PostgreSQL connection URL")?;
+        let mgr = Manager::from_config(
+            pg_config,
+            tls,
+            ManagerConfig {
+                recycling_method: RecyclingMethod::Fast,
+            },
+        );
+        let pool = Pool::builder(mgr)
+            .max_size(10)
+            .build()
+            .context("failed to build PostgreSQL connection pool")?;
+
+        // Verify connectivity immediately.
+        let _ = pool
+            .get()
             .await
             .context("failed to connect to PostgreSQL")?;
         Ok(Self { pool })
     }
 
     pub async fn migrate(&self) -> Result<()> {
-        sqlx::migrate!("./migrations")
-            .run(&self.pool)
+        let client = self.pool.get().await?;
+        client
+            .batch_execute(MIGRATION_001)
             .await
-            .context("failed to run PostgreSQL migrations")?;
+            .context("failed to apply PostgreSQL migrations")?;
         Ok(())
     }
 
-    async fn next_revision(tx: &mut Transaction<'_, Postgres>) -> Result<i64> {
-        let row = sqlx::query(
-            "UPDATE revisions SET current = current + 1 WHERE id = 1 RETURNING current",
-        )
-        .fetch_one(&mut **tx)
-        .await?;
-        Ok(row.get::<i64, _>("current"))
+    async fn next_revision(tx: &Transaction<'_>) -> Result<i64> {
+        let row = tx
+            .query_one(
+                "UPDATE revisions SET current = current + 1 WHERE id = 1 RETURNING current",
+                &[],
+            )
+            .await?;
+        Ok(row.get::<_, i64>("current"))
     }
 
     /// Inserts a newly discovered resource (with empty approved `spec` if gated, or full `spec` if auto-approved)
@@ -84,26 +112,28 @@ impl Store {
             return Ok(existing);
         }
 
-        let mut tx = self.pool.begin().await?;
-        let rev = Self::next_revision(&mut tx).await?;
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let rev = Self::next_revision(&tx).await?;
         let id = Uuid::now_v7();
         let meta_json = serde_json::to_value(&manifest.metadata)?;
 
-        sqlx::query(
+        tx.execute(
             "INSERT INTO resources (id, api_version, kind, namespace, name, owner, metadata, spec, ready, revision)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+            &[
+                &id,
+                &manifest.api_version,
+                &manifest.kind,
+                &manifest.metadata.namespace,
+                &manifest.metadata.name,
+                &owner,
+                &meta_json,
+                &initial_spec,
+                &initial_ready,
+                &rev,
+            ],
         )
-        .bind(id)
-        .bind(&manifest.api_version)
-        .bind(&manifest.kind)
-        .bind(&manifest.metadata.namespace)
-        .bind(&manifest.metadata.name)
-        .bind(owner)
-        .bind(&meta_json)
-        .bind(initial_spec)
-        .bind(initial_ready)
-        .bind(rev)
-        .execute(&mut *tx)
         .await?;
 
         tx.commit().await?;
@@ -121,54 +151,51 @@ impl Store {
         spec: &Value,
         dep_ids: &BTreeSet<Uuid>,
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        let rev = Self::next_revision(&mut tx).await?;
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let rev = Self::next_revision(&tx).await?;
         let meta_json = serde_json::to_value(metadata)?;
 
-        sqlx::query(
+        tx.execute(
             "UPDATE resources
              SET metadata = $2, spec = $3, generation = generation + 1, revision = $4, updated_at = now()
              WHERE id = $1",
+            &[&resource_id, &meta_json, &spec, &rev],
         )
-        .bind(resource_id)
-        .bind(&meta_json)
-        .bind(spec)
-        .bind(rev)
-        .execute(&mut *tx)
         .await?;
 
-        Self::replace_deps(&mut tx, resource_id, dep_ids).await?;
+        Self::replace_deps(&tx, resource_id, dep_ids).await?;
         tx.commit().await?;
         Ok(())
     }
 
     pub async fn sync_deps(&self, resource_id: Uuid, dep_ids: &BTreeSet<Uuid>) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        Self::replace_deps(&mut tx, resource_id, dep_ids).await?;
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        Self::replace_deps(&tx, resource_id, dep_ids).await?;
         tx.commit().await?;
         Ok(())
     }
 
     async fn replace_deps(
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &Transaction<'_>,
         resource_id: Uuid,
         dep_ids: &BTreeSet<Uuid>,
     ) -> Result<()> {
-        sqlx::query("DELETE FROM resource_deps WHERE resource_id = $1")
-            .bind(resource_id)
-            .execute(&mut **tx)
-            .await?;
+        tx.execute(
+            "DELETE FROM resource_deps WHERE resource_id = $1",
+            &[&resource_id],
+        )
+        .await?;
 
         for dep_id in dep_ids {
             if *dep_id == resource_id {
                 continue;
             }
-            sqlx::query(
+            tx.execute(
                 "INSERT INTO resource_deps (resource_id, depends_on_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                &[&resource_id, dep_id],
             )
-            .bind(resource_id)
-            .bind(dep_id)
-            .execute(&mut **tx)
             .await?;
         }
         Ok(())
@@ -189,54 +216,52 @@ impl Store {
             || resource.external_id.as_deref() != external_id;
 
         if !changed {
-            sqlx::query("UPDATE resources SET last_observed_at = now() WHERE id = $1")
-                .bind(resource.id)
-                .execute(&self.pool)
+            let client = self.pool.get().await?;
+            client
+                .execute(
+                    "UPDATE resources SET last_observed_at = now() WHERE id = $1",
+                    &[&resource.id],
+                )
                 .await?;
             return Ok(());
         }
 
-        let mut tx = self.pool.begin().await?;
-        let rev = Self::next_revision(&mut tx).await?;
-        sqlx::query(
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let rev = Self::next_revision(&tx).await?;
+        tx.execute(
             "UPDATE resources
              SET external_id = $2, observed = $3, status = $4, ready = $5,
                  revision = $6, last_observed_at = now(), updated_at = now()
              WHERE id = $1",
+            &[&resource.id, &external_id, &observed, &status, &ready, &rev],
         )
-        .bind(resource.id)
-        .bind(external_id)
-        .bind(observed)
-        .bind(status)
-        .bind(ready)
-        .bind(rev)
-        .execute(&mut *tx)
         .await?;
         tx.commit().await?;
         Ok(())
     }
 
     pub async fn delete_resource(&self, resource_id: Uuid) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        let _ = Self::next_revision(&mut tx).await?;
-        sqlx::query("DELETE FROM resources WHERE id = $1")
-            .bind(resource_id)
-            .execute(&mut *tx)
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let _ = Self::next_revision(&tx).await?;
+        tx.execute("DELETE FROM resources WHERE id = $1", &[&resource_id])
             .await?;
         tx.commit().await?;
         Ok(())
     }
 
     pub async fn get_resource_by_id(&self, id: Uuid) -> Result<Option<StoredResource>> {
-        let row = sqlx::query(
-            "SELECT id, api_version, kind, namespace, name, owner, metadata, spec, observed, status,
-                    external_id, ready, generation, revision, last_observed_at
-             FROM resources WHERE id = $1",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
-        row.map(|r| decode_resource(&r)).transpose()
+        let client = self.pool.get().await?;
+        let row = client
+            .query_opt(
+                "SELECT id, api_version, kind, namespace, name, owner, metadata, spec, observed, status,
+                        external_id, ready, generation, revision, last_observed_at
+                 FROM resources WHERE id = $1",
+                &[&id],
+            )
+            .await?;
+        row.as_ref().map(decode_resource).transpose()
     }
 
     pub async fn get_resource_by_key(
@@ -246,36 +271,32 @@ impl Store {
         namespace: Option<&str>,
         name: &str,
     ) -> Result<Option<StoredResource>> {
+        let client = self.pool.get().await?;
         let row = match namespace {
             Some(ns) => {
-                sqlx::query(
-                    "SELECT id, api_version, kind, namespace, name, owner, metadata, spec, observed, status,
-                            external_id, ready, generation, revision, last_observed_at
-                     FROM resources
-                     WHERE api_version = $1 AND kind = $2 AND namespace = $3 AND name = $4",
-                )
-                .bind(api_version)
-                .bind(kind)
-                .bind(ns)
-                .bind(name)
-                .fetch_optional(&self.pool)
-                .await?
+                client
+                    .query_opt(
+                        "SELECT id, api_version, kind, namespace, name, owner, metadata, spec, observed, status,
+                                external_id, ready, generation, revision, last_observed_at
+                         FROM resources
+                         WHERE api_version = $1 AND kind = $2 AND namespace = $3 AND name = $4",
+                        &[&api_version, &kind, &ns, &name],
+                    )
+                    .await?
             }
             None => {
-                sqlx::query(
-                    "SELECT id, api_version, kind, namespace, name, owner, metadata, spec, observed, status,
-                            external_id, ready, generation, revision, last_observed_at
-                     FROM resources
-                     WHERE api_version = $1 AND kind = $2 AND namespace IS NULL AND name = $3",
-                )
-                .bind(api_version)
-                .bind(kind)
-                .bind(name)
-                .fetch_optional(&self.pool)
-                .await?
+                client
+                    .query_opt(
+                        "SELECT id, api_version, kind, namespace, name, owner, metadata, spec, observed, status,
+                                external_id, ready, generation, revision, last_observed_at
+                         FROM resources
+                         WHERE api_version = $1 AND kind = $2 AND namespace IS NULL AND name = $3",
+                        &[&api_version, &kind, &name],
+                    )
+                    .await?
             }
         };
-        row.map(|r| decode_resource(&r)).transpose()
+        row.as_ref().map(decode_resource).transpose()
     }
 
     pub async fn list_resources(
@@ -283,46 +304,47 @@ impl Store {
         namespace: Option<&str>,
         owner: Option<&str>,
     ) -> Result<Vec<StoredResource>> {
+        let client = self.pool.get().await?;
         let rows = match (namespace, owner) {
             (Some(ns), Some(own)) => {
-                sqlx::query(
-                    "SELECT id, api_version, kind, namespace, name, owner, metadata, spec, observed, status,
-                            external_id, ready, generation, revision, last_observed_at
-                     FROM resources WHERE namespace = $1 AND owner = $2 ORDER BY kind, name",
-                )
-                .bind(ns)
-                .bind(own)
-                .fetch_all(&self.pool)
-                .await?
+                client
+                    .query(
+                        "SELECT id, api_version, kind, namespace, name, owner, metadata, spec, observed, status,
+                                external_id, ready, generation, revision, last_observed_at
+                         FROM resources WHERE namespace = $1 AND owner = $2 ORDER BY kind, name",
+                        &[&ns, &own],
+                    )
+                    .await?
             }
             (Some(ns), None) => {
-                sqlx::query(
-                    "SELECT id, api_version, kind, namespace, name, owner, metadata, spec, observed, status,
-                            external_id, ready, generation, revision, last_observed_at
-                     FROM resources WHERE namespace = $1 ORDER BY kind, name",
-                )
-                .bind(ns)
-                .fetch_all(&self.pool)
-                .await?
+                client
+                    .query(
+                        "SELECT id, api_version, kind, namespace, name, owner, metadata, spec, observed, status,
+                                external_id, ready, generation, revision, last_observed_at
+                         FROM resources WHERE namespace = $1 ORDER BY kind, name",
+                        &[&ns],
+                    )
+                    .await?
             }
             (None, Some(own)) => {
-                sqlx::query(
-                    "SELECT id, api_version, kind, namespace, name, owner, metadata, spec, observed, status,
-                            external_id, ready, generation, revision, last_observed_at
-                     FROM resources WHERE owner = $1 ORDER BY namespace NULLS FIRST, kind, name",
-                )
-                .bind(own)
-                .fetch_all(&self.pool)
-                .await?
+                client
+                    .query(
+                        "SELECT id, api_version, kind, namespace, name, owner, metadata, spec, observed, status,
+                                external_id, ready, generation, revision, last_observed_at
+                         FROM resources WHERE owner = $1 ORDER BY namespace NULLS FIRST, kind, name",
+                        &[&own],
+                    )
+                    .await?
             }
             (None, None) => {
-                sqlx::query(
-                    "SELECT id, api_version, kind, namespace, name, owner, metadata, spec, observed, status,
-                            external_id, ready, generation, revision, last_observed_at
-                     FROM resources ORDER BY namespace NULLS FIRST, kind, name",
-                )
-                .fetch_all(&self.pool)
-                .await?
+                client
+                    .query(
+                        "SELECT id, api_version, kind, namespace, name, owner, metadata, spec, observed, status,
+                                external_id, ready, generation, revision, last_observed_at
+                         FROM resources ORDER BY namespace NULLS FIRST, kind, name",
+                        &[],
+                    )
+                    .await?
             }
         };
         rows.iter().map(decode_resource).collect()
@@ -331,66 +353,71 @@ impl Store {
     /// Upserts the single active Change for `target_id` using the partial unique index `changes_one_active`.
     /// When `hash` changes, PostgreSQL atomically resets `decision` (invalidating any stale approval).
     pub async fn upsert_change(&self, input: &UpsertChangeInput<'_>) -> Result<StoredChange> {
+        let client = self.pool.get().await?;
         let id = Uuid::now_v7();
         let short = &id.simple().to_string()[24..];
         let name = format!("{}-{short}", input.target_name);
+        let reason_str = input.reason.as_str();
+        let action_str = input.action.as_str();
         let decision_str = input.decision.as_str();
-        let approved_by = if input.decision == ChangeDecision::Approved {
+        let approved_by: Option<&str> = if input.decision == ChangeDecision::Approved {
             Some(input.actor)
         } else {
             None
         };
 
-        let row = sqlx::query(
-            "INSERT INTO changes (
-                 id, name, namespace, target_id, batch_id, reason, action, destructive,
-                 proposed_spec, diff, hash, decision, phase, actor, approved_by, approved_at
-             )
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'waiting', $13, $14,
-                     CASE WHEN $12 = 'approved' THEN now() ELSE NULL END)
-             ON CONFLICT (target_id) WHERE phase IN ('waiting', 'running')
-             DO UPDATE SET
-                 batch_id = EXCLUDED.batch_id,
-                 reason = EXCLUDED.reason,
-                 action = EXCLUDED.action,
-                 destructive = EXCLUDED.destructive,
-                 proposed_spec = EXCLUDED.proposed_spec,
-                 diff = EXCLUDED.diff,
-                 hash = EXCLUDED.hash,
-                 decision = CASE
-                     WHEN changes.hash <> EXCLUDED.hash THEN EXCLUDED.decision
-                     WHEN changes.decision = 'pending' AND EXCLUDED.decision = 'approved' THEN 'approved'
-                     ELSE changes.decision
-                 END,
-                 approved_by = CASE
-                     WHEN changes.hash <> EXCLUDED.hash THEN EXCLUDED.approved_by
-                     WHEN changes.decision = 'pending' AND EXCLUDED.decision = 'approved' THEN EXCLUDED.approved_by
-                     ELSE changes.approved_by
-                 END,
-                 approved_at = CASE
-                     WHEN changes.hash <> EXCLUDED.hash THEN EXCLUDED.approved_at
-                     WHEN changes.decision = 'pending' AND EXCLUDED.decision = 'approved' THEN EXCLUDED.approved_at
-                     ELSE changes.approved_at
-                 END,
-                 updated_at = now()
-             RETURNING id",
-        )
-        .bind(id)
-        .bind(&name)
-        .bind(input.namespace)
-        .bind(input.target_id)
-        .bind(input.batch_id)
-        .bind(input.reason.as_str())
-        .bind(input.action.as_str())
-        .bind(input.destructive)
-        .bind(input.proposed_spec)
-        .bind(input.diff)
-        .bind(input.hash)
-        .bind(decision_str)
-        .bind(input.actor)
-        .bind(approved_by)
-        .fetch_one(&self.pool)
-        .await?;
+        let row = client
+            .query_one(
+                "INSERT INTO changes (
+                     id, name, namespace, target_id, batch_id, reason, action, destructive,
+                     proposed_spec, diff, hash, decision, phase, actor, approved_by, approved_at
+                 )
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'waiting', $13, $14,
+                         CASE WHEN $12 = 'approved' THEN now() ELSE NULL END)
+                 ON CONFLICT (target_id) WHERE phase IN ('waiting', 'running')
+                 DO UPDATE SET
+                     batch_id = EXCLUDED.batch_id,
+                     reason = EXCLUDED.reason,
+                     action = EXCLUDED.action,
+                     destructive = EXCLUDED.destructive,
+                     proposed_spec = EXCLUDED.proposed_spec,
+                     diff = EXCLUDED.diff,
+                     hash = EXCLUDED.hash,
+                     decision = CASE
+                         WHEN changes.hash <> EXCLUDED.hash THEN EXCLUDED.decision
+                         WHEN changes.decision = 'pending' AND EXCLUDED.decision = 'approved' THEN 'approved'
+                         ELSE changes.decision
+                     END,
+                     approved_by = CASE
+                         WHEN changes.hash <> EXCLUDED.hash THEN EXCLUDED.approved_by
+                         WHEN changes.decision = 'pending' AND EXCLUDED.decision = 'approved' THEN EXCLUDED.approved_by
+                         ELSE changes.approved_by
+                     END,
+                     approved_at = CASE
+                         WHEN changes.hash <> EXCLUDED.hash THEN EXCLUDED.approved_at
+                         WHEN changes.decision = 'pending' AND EXCLUDED.decision = 'approved' THEN EXCLUDED.approved_at
+                         ELSE changes.approved_at
+                     END,
+                     updated_at = now()
+                 RETURNING id",
+                &[
+                    &id,
+                    &name,
+                    &input.namespace,
+                    &input.target_id,
+                    &input.batch_id,
+                    &reason_str,
+                    &action_str,
+                    &input.destructive,
+                    &input.proposed_spec,
+                    &input.diff,
+                    &input.hash,
+                    &decision_str,
+                    &input.actor,
+                    &approved_by,
+                ],
+            )
+            .await?;
 
         let change_id: Uuid = row.get("id");
         self.get_change_by_id(change_id)
@@ -405,51 +432,52 @@ impl Store {
         &self,
         lease_seconds: i64,
     ) -> Result<Option<StoredChange>> {
-        let row = sqlx::query(
-            "WITH next_change AS (
-                 SELECT c.id
-                 FROM changes c
-                 WHERE c.decision = 'approved'
-                   AND c.phase = 'waiting'
-                   AND (c.lease_until IS NULL OR c.lease_until < now())
-                   AND (
-                       (c.action <> 'delete' AND NOT EXISTS (
-                           SELECT 1
-                           FROM resource_deps d
-                           JOIN resources dep ON dep.id = d.depends_on_id
-                           WHERE d.resource_id = c.target_id
-                             AND (
-                                 dep.ready = FALSE
-                                 OR EXISTS (
-                                     SELECT 1 FROM changes dc
-                                     WHERE dc.target_id = dep.id
-                                       AND dc.phase IN ('waiting', 'running')
+        let client = self.pool.get().await?;
+        let row = client
+            .query_opt(
+                "WITH next_change AS (
+                     SELECT c.id
+                     FROM changes c
+                     WHERE c.decision = 'approved'
+                       AND c.phase = 'waiting'
+                       AND (c.lease_until IS NULL OR c.lease_until < now())
+                       AND (
+                           (c.action <> 'delete' AND NOT EXISTS (
+                               SELECT 1
+                               FROM resource_deps d
+                               JOIN resources dep ON dep.id = d.depends_on_id
+                               WHERE d.resource_id = c.target_id
+                                 AND (
+                                     dep.ready = FALSE
+                                     OR EXISTS (
+                                         SELECT 1 FROM changes dc
+                                         WHERE dc.target_id = dep.id
+                                           AND dc.phase IN ('waiting', 'running')
+                                     )
                                  )
-                             )
-                       ))
-                       OR
-                       (c.action = 'delete' AND NOT EXISTS (
-                           SELECT 1
-                           FROM resource_deps d
-                           WHERE d.depends_on_id = c.target_id
-                       ))
-                   )
-                 ORDER BY c.created_at
-                 FOR UPDATE OF c SKIP LOCKED
-                 LIMIT 1
-             )
-             UPDATE changes c
-             SET phase = 'running',
-                 lease_epoch = c.lease_epoch + 1,
-                 lease_until = now() + make_interval(secs => $1::double precision),
-                 updated_at = now()
-             FROM next_change nc
-             WHERE c.id = nc.id
-             RETURNING c.id",
-        )
-        .bind(lease_seconds)
-        .fetch_optional(&self.pool)
-        .await?;
+                           ))
+                           OR
+                           (c.action = 'delete' AND NOT EXISTS (
+                               SELECT 1
+                               FROM resource_deps d
+                               WHERE d.depends_on_id = c.target_id
+                           ))
+                       )
+                     ORDER BY c.created_at
+                     FOR UPDATE OF c SKIP LOCKED
+                     LIMIT 1
+                 )
+                 UPDATE changes c
+                 SET phase = 'running',
+                     lease_epoch = c.lease_epoch + 1,
+                     lease_until = now() + make_interval(secs => $1::double precision),
+                     updated_at = now()
+                 FROM next_change nc
+                 WHERE c.id = nc.id
+                 RETURNING c.id",
+                &[&lease_seconds],
+            )
+            .await?;
 
         let Some(row) = row else {
             return Ok(None);
@@ -465,18 +493,17 @@ impl Store {
         lease_epoch: i64,
         intent_key: &str,
     ) -> Result<()> {
-        let res = sqlx::query(
-            "UPDATE changes
-             SET create_intent_key = $3, updated_at = now()
-             WHERE id = $1 AND lease_epoch = $2 AND phase = 'running'",
-        )
-        .bind(change_id)
-        .bind(lease_epoch)
-        .bind(intent_key)
-        .execute(&self.pool)
-        .await?;
+        let client = self.pool.get().await?;
+        let affected = client
+            .execute(
+                "UPDATE changes
+                 SET create_intent_key = $3, updated_at = now()
+                 WHERE id = $1 AND lease_epoch = $2 AND phase = 'running'",
+                &[&change_id, &lease_epoch, &intent_key],
+            )
+            .await?;
 
-        if res.rows_affected() == 0 {
+        if affected == 0 {
             bail!("lost lease while recording create intent for Change {change_id}");
         }
         Ok(())
@@ -489,37 +516,41 @@ impl Store {
         final_phase: ChangePhase,
         error: Option<&str>,
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        let res = sqlx::query(
-            "UPDATE changes
-             SET phase = $4, error = $5, lease_until = NULL, updated_at = now()
-             WHERE id = $1
-               AND lease_epoch = $2
-               AND hash = $3
-               AND decision = 'approved'",
-        )
-        .bind(change.id)
-        .bind(change.lease_epoch)
-        .bind(&change.hash)
-        .bind(final_phase.as_str())
-        .bind(error)
-        .execute(&mut *tx)
-        .await?;
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let phase_str = final_phase.as_str();
+        let affected = tx
+            .execute(
+                "UPDATE changes
+                 SET phase = $4, error = $5, lease_until = NULL, updated_at = now()
+                 WHERE id = $1
+                   AND lease_epoch = $2
+                   AND hash = $3
+                   AND decision = 'approved'",
+                &[
+                    &change.id,
+                    &change.lease_epoch,
+                    &change.hash,
+                    &phase_str,
+                    &error,
+                ],
+            )
+            .await?;
 
-        if res.rows_affected() == 0 {
+        if affected == 0 {
             bail!(
                 "CAS failed completing Change {} (lease expired or hash changed)",
                 change.name
             );
         }
 
-        Self::archive_change(&mut tx, change.id).await?;
+        Self::archive_change(&tx, change.id).await?;
         tx.commit().await?;
         Ok(())
     }
 
-    async fn archive_change(tx: &mut Transaction<'_, Postgres>, change_id: Uuid) -> Result<()> {
-        sqlx::query(
+    async fn archive_change(tx: &Transaction<'_>, change_id: Uuid) -> Result<()> {
+        tx.execute(
             "INSERT INTO changes_history (
                  id, name, namespace, target_id, batch_id, reason, action, destructive,
                  proposed_spec, diff, hash, decision, phase, actor, approved_by, approved_at, error, created_at
@@ -528,9 +559,8 @@ impl Store {
                     proposed_spec, diff, hash, decision, phase, actor, approved_by, approved_at, error, created_at
              FROM changes
              WHERE id = $1",
+            &[&change_id],
         )
-        .bind(change_id)
-        .execute(&mut **tx)
         .await?;
         Ok(())
     }
@@ -551,38 +581,34 @@ impl Store {
             bail!("no matching pending Change found");
         }
 
-        let mut tx = self.pool.begin().await?;
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
         let mut updated_ids = Vec::with_capacity(candidates.len());
 
         for ch in &candidates {
             if ch.reason == ChangeReason::Apply.as_str()
                 && let Some(proposed) = &ch.proposed_spec
             {
-                let rev = Self::next_revision(&mut tx).await?;
-                sqlx::query(
+                let rev = Self::next_revision(&tx).await?;
+                tx.execute(
                     "UPDATE resources
                      SET spec = $2, generation = generation + 1, revision = $3, updated_at = now()
                      WHERE id = $1",
+                    &[&ch.target_id, proposed, &rev],
                 )
-                .bind(ch.target_id)
-                .bind(proposed)
-                .bind(rev)
-                .execute(&mut *tx)
                 .await?;
             }
 
-            let res = sqlx::query(
-                "UPDATE changes
-                 SET decision = 'approved', approved_by = $3, approved_at = now(), updated_at = now()
-                 WHERE id = $1 AND hash = $2 AND decision = 'pending' AND phase = 'waiting'",
-            )
-            .bind(ch.id)
-            .bind(&ch.hash)
-            .bind(actor)
-            .execute(&mut *tx)
-            .await?;
+            let affected = tx
+                .execute(
+                    "UPDATE changes
+                     SET decision = 'approved', approved_by = $3, approved_at = now(), updated_at = now()
+                     WHERE id = $1 AND hash = $2 AND decision = 'pending' AND phase = 'waiting'",
+                    &[&ch.id, &ch.hash, &actor],
+                )
+                .await?;
 
-            if res.rows_affected() == 0 {
+            if affected == 0 {
                 bail!("Change {} changed concurrently while approving", ch.name);
             }
             updated_ids.push(ch.id);
@@ -615,7 +641,8 @@ impl Store {
             bail!("no matching pending Change found");
         }
 
-        let mut tx = self.pool.begin().await?;
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
         let mut updated_ids = Vec::with_capacity(candidates.len());
 
         for ch in &candidates {
@@ -625,21 +652,19 @@ impl Store {
                     ch.name
                 );
             }
-            let res = sqlx::query(
-                "UPDATE changes
-                 SET decision = 'rejected', phase = 'rejected', approved_by = $3, approved_at = now(), updated_at = now()
-                 WHERE id = $1 AND hash = $2 AND decision = 'pending' AND phase = 'waiting'",
-            )
-            .bind(ch.id)
-            .bind(&ch.hash)
-            .bind(actor)
-            .execute(&mut *tx)
-            .await?;
+            let affected = tx
+                .execute(
+                    "UPDATE changes
+                     SET decision = 'rejected', phase = 'rejected', approved_by = $3, approved_at = now(), updated_at = now()
+                     WHERE id = $1 AND hash = $2 AND decision = 'pending' AND phase = 'waiting'",
+                    &[&ch.id, &ch.hash, &actor],
+                )
+                .await?;
 
-            if res.rows_affected() == 0 {
+            if affected == 0 {
                 bail!("Change {} changed concurrently while rejecting", ch.name);
             }
-            Self::archive_change(&mut tx, ch.id).await?;
+            Self::archive_change(&tx, ch.id).await?;
             updated_ids.push(ch.id);
         }
 
@@ -670,7 +695,8 @@ impl Store {
             bail!("no matching pending drift Change found");
         }
 
-        let mut tx = self.pool.begin().await?;
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
         let mut updated_ids = Vec::with_capacity(candidates.len());
 
         for ch in &candidates {
@@ -682,32 +708,28 @@ impl Store {
                 );
             }
 
-            let rev = Self::next_revision(&mut tx).await?;
-            sqlx::query(
+            let rev = Self::next_revision(&tx).await?;
+            tx.execute(
                 "UPDATE resources
                  SET spec = COALESCE(observed, spec), generation = generation + 1, revision = $2, updated_at = now()
                  WHERE id = $1",
+                &[&ch.target_id, &rev],
             )
-            .bind(ch.target_id)
-            .bind(rev)
-            .execute(&mut *tx)
             .await?;
 
-            let res = sqlx::query(
-                "UPDATE changes
-                 SET decision = 'accepted', phase = 'applied', approved_by = $3, approved_at = now(), updated_at = now()
-                 WHERE id = $1 AND hash = $2 AND decision = 'pending' AND phase = 'waiting'",
-            )
-            .bind(ch.id)
-            .bind(&ch.hash)
-            .bind(actor)
-            .execute(&mut *tx)
-            .await?;
+            let affected = tx
+                .execute(
+                    "UPDATE changes
+                     SET decision = 'accepted', phase = 'applied', approved_by = $3, approved_at = now(), updated_at = now()
+                     WHERE id = $1 AND hash = $2 AND decision = 'pending' AND phase = 'waiting'",
+                    &[&ch.id, &ch.hash, &actor],
+                )
+                .await?;
 
-            if res.rows_affected() == 0 {
+            if affected == 0 {
                 bail!("Change {} changed concurrently while accepting", ch.name);
             }
-            Self::archive_change(&mut tx, ch.id).await?;
+            Self::archive_change(&tx, ch.id).await?;
             updated_ids.push(ch.id);
         }
 
@@ -741,19 +763,20 @@ impl Store {
     }
 
     pub async fn get_change_by_id(&self, id: Uuid) -> Result<Option<StoredChange>> {
-        let row = sqlx::query(
-            "SELECT c.id, c.name, c.namespace, c.target_id,
-                    r.kind || '/' || r.name AS target_ref,
-                    c.batch_id, c.reason, c.action, c.destructive, c.proposed_spec, c.diff,
-                    c.hash, c.decision, c.phase, c.lease_epoch, c.create_intent_key,
-                    c.actor, c.approved_by, c.error, c.created_at
-             FROM changes c
-             JOIN resources r ON r.id = c.target_id
-             WHERE c.id = $1",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
+        let client = self.pool.get().await?;
+        let row = client
+            .query_opt(
+                "SELECT c.id, c.name, c.namespace, c.target_id,
+                        r.kind || '/' || r.name AS target_ref,
+                        c.batch_id, c.reason, c.action, c.destructive, c.proposed_spec, c.diff,
+                        c.hash, c.decision, c.phase, c.lease_epoch, c.create_intent_key,
+                        c.actor, c.approved_by, c.error, c.created_at
+                 FROM changes c
+                 JOIN resources r ON r.id = c.target_id
+                 WHERE c.id = $1",
+                &[&id],
+            )
+            .await?;
         Ok(row.as_ref().map(decode_change))
     }
 
@@ -762,74 +785,77 @@ impl Store {
         namespace: Option<&str>,
         pending_only: bool,
     ) -> Result<Vec<StoredChange>> {
+        let client = self.pool.get().await?;
         let rows = match (namespace, pending_only) {
             (Some(ns), true) => {
-                sqlx::query(
-                    "SELECT c.id, c.name, c.namespace, c.target_id,
-                            r.kind || '/' || r.name AS target_ref,
-                            c.batch_id, c.reason, c.action, c.destructive, c.proposed_spec, c.diff,
-                            c.hash, c.decision, c.phase, c.lease_epoch, c.create_intent_key,
-                            c.actor, c.approved_by, c.error, c.created_at
-                     FROM changes c
-                     JOIN resources r ON r.id = c.target_id
-                     WHERE c.namespace = $1 AND c.decision = 'pending' AND c.phase = 'waiting'
-                     ORDER BY c.created_at DESC",
-                )
-                .bind(ns)
-                .fetch_all(&self.pool)
-                .await?
+                client
+                    .query(
+                        "SELECT c.id, c.name, c.namespace, c.target_id,
+                                r.kind || '/' || r.name AS target_ref,
+                                c.batch_id, c.reason, c.action, c.destructive, c.proposed_spec, c.diff,
+                                c.hash, c.decision, c.phase, c.lease_epoch, c.create_intent_key,
+                                c.actor, c.approved_by, c.error, c.created_at
+                         FROM changes c
+                         JOIN resources r ON r.id = c.target_id
+                         WHERE c.namespace = $1 AND c.decision = 'pending' AND c.phase = 'waiting'
+                         ORDER BY c.created_at DESC",
+                        &[&ns],
+                    )
+                    .await?
             }
             (Some(ns), false) => {
-                sqlx::query(
-                    "SELECT c.id, c.name, c.namespace, c.target_id,
-                            r.kind || '/' || r.name AS target_ref,
-                            c.batch_id, c.reason, c.action, c.destructive, c.proposed_spec, c.diff,
-                            c.hash, c.decision, c.phase, c.lease_epoch, c.create_intent_key,
-                            c.actor, c.approved_by, c.error, c.created_at
-                     FROM changes c
-                     JOIN resources r ON r.id = c.target_id
-                     WHERE c.namespace = $1
-                     ORDER BY c.created_at DESC",
-                )
-                .bind(ns)
-                .fetch_all(&self.pool)
-                .await?
+                client
+                    .query(
+                        "SELECT c.id, c.name, c.namespace, c.target_id,
+                                r.kind || '/' || r.name AS target_ref,
+                                c.batch_id, c.reason, c.action, c.destructive, c.proposed_spec, c.diff,
+                                c.hash, c.decision, c.phase, c.lease_epoch, c.create_intent_key,
+                                c.actor, c.approved_by, c.error, c.created_at
+                         FROM changes c
+                         JOIN resources r ON r.id = c.target_id
+                         WHERE c.namespace = $1
+                         ORDER BY c.created_at DESC",
+                        &[&ns],
+                    )
+                    .await?
             }
             (None, true) => {
-                sqlx::query(
-                    "SELECT c.id, c.name, c.namespace, c.target_id,
-                            r.kind || '/' || r.name AS target_ref,
-                            c.batch_id, c.reason, c.action, c.destructive, c.proposed_spec, c.diff,
-                            c.hash, c.decision, c.phase, c.lease_epoch, c.create_intent_key,
-                            c.actor, c.approved_by, c.error, c.created_at
-                     FROM changes c
-                     JOIN resources r ON r.id = c.target_id
-                     WHERE c.decision = 'pending' AND c.phase = 'waiting'
-                     ORDER BY c.created_at DESC",
-                )
-                .fetch_all(&self.pool)
-                .await?
+                client
+                    .query(
+                        "SELECT c.id, c.name, c.namespace, c.target_id,
+                                r.kind || '/' || r.name AS target_ref,
+                                c.batch_id, c.reason, c.action, c.destructive, c.proposed_spec, c.diff,
+                                c.hash, c.decision, c.phase, c.lease_epoch, c.create_intent_key,
+                                c.actor, c.approved_by, c.error, c.created_at
+                         FROM changes c
+                         JOIN resources r ON r.id = c.target_id
+                         WHERE c.decision = 'pending' AND c.phase = 'waiting'
+                         ORDER BY c.created_at DESC",
+                        &[],
+                    )
+                    .await?
             }
             (None, false) => {
-                sqlx::query(
-                    "SELECT c.id, c.name, c.namespace, c.target_id,
-                            r.kind || '/' || r.name AS target_ref,
-                            c.batch_id, c.reason, c.action, c.destructive, c.proposed_spec, c.diff,
-                            c.hash, c.decision, c.phase, c.lease_epoch, c.create_intent_key,
-                            c.actor, c.approved_by, c.error, c.created_at
-                     FROM changes c
-                     JOIN resources r ON r.id = c.target_id
-                     ORDER BY c.created_at DESC",
-                )
-                .fetch_all(&self.pool)
-                .await?
+                client
+                    .query(
+                        "SELECT c.id, c.name, c.namespace, c.target_id,
+                                r.kind || '/' || r.name AS target_ref,
+                                c.batch_id, c.reason, c.action, c.destructive, c.proposed_spec, c.diff,
+                                c.hash, c.decision, c.phase, c.lease_epoch, c.create_intent_key,
+                                c.actor, c.approved_by, c.error, c.created_at
+                         FROM changes c
+                         JOIN resources r ON r.id = c.target_id
+                         ORDER BY c.created_at DESC",
+                        &[],
+                    )
+                    .await?
             }
         };
         Ok(rows.iter().map(decode_change).collect())
     }
 }
 
-fn decode_resource(row: &sqlx::postgres::PgRow) -> Result<StoredResource> {
+fn decode_resource(row: &Row) -> Result<StoredResource> {
     let meta_val: Value = row.get("metadata");
     let metadata: Metadata = serde_json::from_value(meta_val)?;
     Ok(StoredResource {
@@ -847,11 +873,11 @@ fn decode_resource(row: &sqlx::postgres::PgRow) -> Result<StoredResource> {
         ready: row.get("ready"),
         generation: row.get("generation"),
         revision: row.get("revision"),
-        last_observed_at: row.get::<Option<OffsetDateTime>, _>("last_observed_at"),
+        last_observed_at: row.get::<_, Option<OffsetDateTime>>("last_observed_at"),
     })
 }
 
-fn decode_change(row: &sqlx::postgres::PgRow) -> StoredChange {
+fn decode_change(row: &Row) -> StoredChange {
     StoredChange {
         id: row.get("id"),
         name: row.get("name"),
