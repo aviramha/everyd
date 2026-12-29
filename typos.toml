@@ -4,6 +4,7 @@ extend-exclude = ["Cargo.lock", "migrations/"]
 [default.extend-words]
 everyd = "everyd"
 everyctl = "everyctl"
+mirrord = "mirrord"
 cloudsql = "cloudsql"
 rustls = "rustls"
 sqlx = "sqlx"
