@@ -76,8 +76,8 @@ fn collect_declared_diffs(
     if let (Value::Object(d_map), Value::Object(o_map)) = (desired, observed) {
         for (k, d_val) in d_map {
             let path = format!("{prefix}.{k}");
-            match o_map.get(k) {
-                Some(o_val) => collect_declared_diffs(
+            if let Some(o_val) = o_map.get(k) {
+                collect_declared_diffs(
                     &path,
                     d_val,
                     o_val,
@@ -85,14 +85,13 @@ fn collect_declared_diffs(
                     sensitive_fields,
                     out,
                     requires_replace,
-                ),
-                None => {
-                    if is_path_match(&path, replace_fields) {
-                        *requires_replace = true;
-                    }
-                    let shown = format_value(&path, d_val, sensitive_fields);
-                    out.insert(path, Value::String(format!("<unset> -> {shown}")));
+                );
+            } else {
+                if is_path_match(&path, replace_fields) {
+                    *requires_replace = true;
                 }
+                let shown = format_value(&path, d_val, sensitive_fields);
+                out.insert(path, Value::String(format!("<unset> -> {shown}")));
             }
         }
     } else if desired != observed {
