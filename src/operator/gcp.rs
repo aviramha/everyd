@@ -1,19 +1,30 @@
 use super::{BoxFuture, Observed, Operator, OperatorError};
 use crate::gcp::GcpAuth;
 use crate::model::KindSchema;
-use serde::Deserialize;
+use google_cloud_sql_v1::{
+    client::SqlInstancesService,
+    model::{
+        DatabaseFlags, DatabaseInstance, IpConfiguration, Settings, SqlAvailabilityType,
+        SqlDatabaseVersion, database_instance::SqlInstanceState,
+    },
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
-/// Built-in operator for `gcp.everyd.dev/v1` `CloudSqlInstance` using Cloud SQL Admin REST API + OIDC/ADC.
-pub struct CloudSqlOperator {
-    gcp: GcpAuth,
+/// Built-in operator for `gcp.everyd.dev/v1` `CloudSqlInstance` backed by the official
+/// `google-cloud-sql-v1` SDK client.
+pub struct CloudSqlOperator;
+
+impl Default for CloudSqlOperator {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CloudSqlOperator {
     #[must_use]
-    pub fn new(gcp: GcpAuth) -> Self {
-        Self { gcp }
+    pub fn new() -> Self {
+        Self
     }
 
     fn parse_id(id: &str) -> Result<(&str, &str), OperatorError> {
@@ -23,49 +34,60 @@ impl CloudSqlOperator {
             ))
         })
     }
-}
 
-#[derive(Deserialize)]
-struct SqlListResp {
-    #[serde(default)]
-    items: Vec<SqlInstanceResp>,
-}
+    async fn client() -> Result<SqlInstancesService, OperatorError> {
+        SqlInstancesService::builder()
+            .build()
+            .await
+            .map_err(|e| OperatorError::Failed(format!("failed to build Cloud SQL client: {e}")))
+    }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SqlInstanceResp {
-    name: String,
-    project: Option<String>,
-    region: String,
-    database_version: String,
-    state: String,
-    connection_name: Option<String>,
-    settings: Option<SqlSettings>,
-}
+    fn build_settings(key: Option<&str>, want: &Value) -> Settings {
+        let tier = want
+            .get("tier")
+            .and_then(|v| v.as_str())
+            .unwrap_or("db-custom-2-7680");
+        let ha = want
+            .get("highAvailability")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let iam_auth = want.get("iamAuth").and_then(Value::as_bool).unwrap_or(true);
+        let require_ssl = want
+            .get("requireSsl")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SqlSettings {
-    availability_type: Option<String>,
-    #[serde(default)]
-    database_flags: Vec<SqlFlag>,
-    ip_configuration: Option<SqlIpConfig>,
-    #[serde(default)]
-    user_labels: HashMap<String, String>,
-}
+        let mut flags = Vec::new();
+        if iam_auth {
+            flags.push(
+                DatabaseFlags::new()
+                    .set_name("cloudsql.iam_authentication")
+                    .set_value("on"),
+            );
+        }
 
-#[derive(Deserialize)]
-struct SqlFlag {
-    name: String,
-    value: String,
-}
+        let mut ip_cfg = IpConfiguration::new().set_require_ssl(require_ssl);
+        if let Some(net) = want.get("privateNetwork").and_then(|v| v.as_str()) {
+            ip_cfg = ip_cfg.set_private_network(net);
+        }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SqlIpConfig {
-    require_ssl: Option<bool>,
-    #[serde(default)]
-    authorized_networks: Vec<Value>,
+        let mut settings = Settings::new()
+            .set_tier(tier)
+            .set_availability_type(if ha {
+                SqlAvailabilityType::Regional
+            } else {
+                SqlAvailabilityType::Zonal
+            })
+            .set_database_flags(flags)
+            .set_ip_configuration(ip_cfg);
+
+        if let Some(k) = key {
+            let mut labels = HashMap::new();
+            labels.insert("everyd-key".to_string(), sanitize_gcp_label(k));
+            settings = settings.set_user_labels(labels);
+        }
+        settings
+    }
 }
 
 impl Operator for CloudSqlOperator {
@@ -87,43 +109,25 @@ impl Operator for CloudSqlOperator {
     ) -> BoxFuture<'a, Result<Observed, OperatorError>> {
         Box::pin(async move {
             let (project, instance) = Self::parse_id(id)?;
-            let token = self
-                .gcp
-                .access_token()
-                .await
-                .map_err(|e| OperatorError::Failed(e.to_string()))?;
-
-            let url = format!(
-                "https://sqladmin.googleapis.com/v1/projects/{project}/instances/{instance}"
-            );
-            let resp = self
-                .gcp
-                .http()
-                .get(&url)
-                .bearer_auth(&token)
+            let client = Self::client().await?;
+            let info = match client
+                .get()
+                .set_project(project)
+                .set_instance(instance)
                 .send()
                 .await
-                .map_err(|e| OperatorError::Failed(e.to_string()))?;
+            {
+                Ok(inst) => inst,
+                Err(e) if e.http_status_code() == Some(404) => return Err(OperatorError::NotFound),
+                Err(e) => {
+                    return Err(OperatorError::Failed(format!(
+                        "Cloud SQL observe failed: {e}"
+                    )));
+                }
+            };
 
-            if resp.status().as_u16() == 404 {
-                return Err(OperatorError::NotFound);
-            }
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                return Err(OperatorError::Failed(format!(
-                    "Cloud SQL observe failed ({status}): {body}"
-                )));
-            }
-
-            let info: SqlInstanceResp = resp
-                .json()
-                .await
-                .map_err(|e| OperatorError::Failed(e.to_string()))?;
             let settings = info.settings.as_ref();
-            let ha = settings
-                .and_then(|s| s.availability_type.as_deref())
-                .is_some_and(|t| t == "REGIONAL");
+            let ha = settings.is_some_and(|s| s.availability_type == SqlAvailabilityType::Regional);
             let iam_auth = settings.is_some_and(|s| {
                 s.database_flags
                     .iter()
@@ -137,20 +141,35 @@ impl Operator for CloudSqlOperator {
                 .and_then(|s| s.ip_configuration.as_ref())
                 .is_some_and(|ip| ip.authorized_networks.is_empty());
 
-            let conn_name = info
-                .connection_name
-                .unwrap_or_else(|| format!("{project}:{}:{}", info.region, info.name));
+            let conn_name = if info.connection_name.is_empty() {
+                format!("{project}:{}:{}", info.region, info.name)
+            } else {
+                info.connection_name
+            };
+            let proj = if info.project.is_empty() {
+                project.to_string()
+            } else {
+                info.project
+            };
+            let engine = info
+                .database_version
+                .name()
+                .unwrap_or("POSTGRES_17")
+                .to_string();
+            let state_name = info.state.name().unwrap_or("UNKNOWN").to_string();
+            let ready = info.state == SqlInstanceState::Runnable;
+
             let spec = json!({
-                "project": info.project.unwrap_or_else(|| project.to_string()),
+                "project": proj,
                 "region": info.region,
-                "engine": info.database_version,
+                "engine": engine,
                 "highAvailability": ha,
                 "iamAuth": iam_auth,
                 "requireSsl": require_ssl,
                 "connectorOnly": connector_only,
             });
             let status = json!({
-                "state": info.state,
+                "state": state_name,
                 "connectionName": conn_name,
                 "url": format!("cloudsql://{conn_name}/everyd?auth=gcp-iam"),
             });
@@ -158,7 +177,7 @@ impl Operator for CloudSqlOperator {
             Ok(Observed {
                 spec,
                 status,
-                ready: info.state == "RUNNABLE",
+                ready,
             })
         })
     }
@@ -183,68 +202,21 @@ impl Operator for CloudSqlOperator {
                 .get("engine")
                 .and_then(|v| v.as_str())
                 .unwrap_or("POSTGRES_17");
-            let tier = want
-                .get("tier")
-                .and_then(|v| v.as_str())
-                .unwrap_or("db-custom-2-7680");
-            let ha = want
-                .get("highAvailability")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let iam_auth = want.get("iamAuth").and_then(Value::as_bool).unwrap_or(true);
-            let require_ssl = want
-                .get("requireSsl")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
 
-            let token = self
-                .gcp
-                .access_token()
-                .await
-                .map_err(|e| OperatorError::Failed(e.to_string()))?;
+            let body = DatabaseInstance::new()
+                .set_name(name)
+                .set_region(region)
+                .set_database_version(SqlDatabaseVersion::from(engine))
+                .set_settings(Self::build_settings(Some(key), want));
 
-            let mut flags = Vec::new();
-            if iam_auth {
-                flags.push(json!({ "name": "cloudsql.iam_authentication", "value": "on" }));
-            }
-
-            let sanitized_label = sanitize_gcp_label(key);
-            let body = json!({
-                "name": name,
-                "region": region,
-                "databaseVersion": engine,
-                "settings": {
-                    "tier": tier,
-                    "availabilityType": if ha { "REGIONAL" } else { "ZONAL" },
-                    "databaseFlags": flags,
-                    "ipConfiguration": {
-                        "requireSsl": require_ssl,
-                        "authorizedNetworks": [],
-                    },
-                    "userLabels": {
-                        "everyd-key": sanitized_label,
-                    },
-                },
-            });
-
-            let url = format!("https://sqladmin.googleapis.com/v1/projects/{project}/instances");
-            let resp = self
-                .gcp
-                .http()
-                .post(&url)
-                .bearer_auth(&token)
-                .json(&body)
+            let client = Self::client().await?;
+            client
+                .insert()
+                .set_project(project)
+                .set_body(body)
                 .send()
                 .await
-                .map_err(|e| OperatorError::Failed(e.to_string()))?;
-
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let text = resp.text().await.unwrap_or_default();
-                return Err(OperatorError::Failed(format!(
-                    "Cloud SQL create failed ({status}): {text}"
-                )));
-            }
+                .map_err(|e| OperatorError::Failed(format!("Cloud SQL create failed: {e}")))?;
 
             Ok(format!("{project}/{name}"))
         })
@@ -257,56 +229,17 @@ impl Operator for CloudSqlOperator {
     ) -> BoxFuture<'a, Result<(), OperatorError>> {
         Box::pin(async move {
             let (project, instance) = Self::parse_id(id)?;
-            let ha = want
-                .get("highAvailability")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let iam_auth = want.get("iamAuth").and_then(Value::as_bool).unwrap_or(true);
-            let require_ssl = want
-                .get("requireSsl")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
+            let body = DatabaseInstance::new().set_settings(Self::build_settings(None, want));
 
-            let token = self
-                .gcp
-                .access_token()
-                .await
-                .map_err(|e| OperatorError::Failed(e.to_string()))?;
-
-            let mut flags = Vec::new();
-            if iam_auth {
-                flags.push(json!({ "name": "cloudsql.iam_authentication", "value": "on" }));
-            }
-            let body = json!({
-                "settings": {
-                    "availabilityType": if ha { "REGIONAL" } else { "ZONAL" },
-                    "databaseFlags": flags,
-                    "ipConfiguration": {
-                        "requireSsl": require_ssl,
-                    },
-                },
-            });
-
-            let url = format!(
-                "https://sqladmin.googleapis.com/v1/projects/{project}/instances/{instance}"
-            );
-            let resp = self
-                .gcp
-                .http()
-                .patch(&url)
-                .bearer_auth(&token)
-                .json(&body)
+            let client = Self::client().await?;
+            client
+                .patch()
+                .set_project(project)
+                .set_instance(instance)
+                .set_body(body)
                 .send()
                 .await
-                .map_err(|e| OperatorError::Failed(e.to_string()))?;
-
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let text = resp.text().await.unwrap_or_default();
-                return Err(OperatorError::Failed(format!(
-                    "Cloud SQL update failed ({status}): {text}"
-                )));
-            }
+                .map_err(|e| OperatorError::Failed(format!("Cloud SQL update failed: {e}")))?;
             Ok(())
         })
     }
@@ -318,35 +251,20 @@ impl Operator for CloudSqlOperator {
     ) -> BoxFuture<'a, Result<(), OperatorError>> {
         Box::pin(async move {
             let (project, instance) = Self::parse_id(id)?;
-            let token = self
-                .gcp
-                .access_token()
-                .await
-                .map_err(|e| OperatorError::Failed(e.to_string()))?;
-
-            let url = format!(
-                "https://sqladmin.googleapis.com/v1/projects/{project}/instances/{instance}"
-            );
-            let resp = self
-                .gcp
-                .http()
-                .delete(&url)
-                .bearer_auth(&token)
+            let client = Self::client().await?;
+            match client
+                .delete()
+                .set_project(project)
+                .set_instance(instance)
                 .send()
                 .await
-                .map_err(|e| OperatorError::Failed(e.to_string()))?;
-
-            if resp.status().as_u16() == 404 {
-                return Ok(());
+            {
+                Ok(_) => Ok(()),
+                Err(e) if e.http_status_code() == Some(404) => Ok(()),
+                Err(e) => Err(OperatorError::Failed(format!(
+                    "Cloud SQL delete failed: {e}"
+                ))),
             }
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let text = resp.text().await.unwrap_or_default();
-                return Err(OperatorError::Failed(format!(
-                    "Cloud SQL delete failed ({status}): {text}"
-                )));
-            }
-            Ok(())
         })
     }
 
@@ -363,36 +281,16 @@ impl Operator for CloudSqlOperator {
                 .ok_or_else(|| {
                     OperatorError::Failed("CloudSqlInstance find missing spec.project".to_string())
                 })?;
-            let token = self
-                .gcp
-                .access_token()
-                .await
-                .map_err(|e| OperatorError::Failed(e.to_string()))?;
 
-            let url = format!("https://sqladmin.googleapis.com/v1/projects/{project}/instances");
-            let resp = self
-                .gcp
-                .http()
-                .get(&url)
-                .bearer_auth(&token)
+            let client = Self::client().await?;
+            let list = client
+                .list()
+                .set_project(project)
                 .send()
                 .await
-                .map_err(|e| OperatorError::Failed(e.to_string()))?;
+                .map_err(|e| OperatorError::Failed(format!("Cloud SQL list failed: {e}")))?;
 
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let text = resp.text().await.unwrap_or_default();
-                return Err(OperatorError::Failed(format!(
-                    "Cloud SQL list failed ({status}): {text}"
-                )));
-            }
-
-            let list: SqlListResp = resp
-                .json()
-                .await
-                .map_err(|e| OperatorError::Failed(e.to_string()))?;
             let wanted_label = sanitize_gcp_label(key);
-
             for inst in list.items {
                 let label_match = inst
                     .settings
@@ -409,6 +307,8 @@ impl Operator for CloudSqlOperator {
 }
 
 /// Built-in operator for `gcp.everyd.dev/v1` `WorkloadIdentityBinding` (IAM WIF provider for GitHub OIDC).
+/// Note: `googleapis/google-cloud-rust` does not publish a Workload Identity Pools client crate yet, so this
+/// operator uses `google-cloud-auth` tokens over HTTPS.
 pub struct WorkloadIdentityOperator {
     gcp: GcpAuth,
 }
@@ -469,7 +369,10 @@ impl Operator for WorkloadIdentityOperator {
             });
             Ok(Observed {
                 spec,
-                status: json!({ "resourceName": id, "state": raw.get("state").cloned().unwrap_or(Value::Null) }),
+                status: json!({
+                    "resourceName": id,
+                    "state": raw.get("state").cloned().unwrap_or(Value::Null),
+                }),
                 ready: active,
             })
         })

@@ -1,13 +1,13 @@
 use crate::model::ResourceManifest;
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use google_cloud_auth::credentials::Builder as CredentialsBuilder;
+use google_cloud_kms_v1::client::KeyManagementService;
+use google_cloud_sql_v1::{client::SqlInstancesService, model::SqlIpAddressType};
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
-use tokio::process::Command;
+use serde::Deserialize;
 use url::Url;
 
-const METADATA_TOKEN_URL: &str =
-    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token";
 const METADATA_EMAIL_URL: &str =
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email";
 
@@ -18,48 +18,8 @@ pub struct ResolvedDatabase {
 }
 
 #[derive(Deserialize)]
-struct TokenResp {
-    access_token: String,
-}
-
-#[derive(Deserialize)]
 struct TokenInfo {
     email: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SqlIpAddr {
-    ip_address: String,
-    #[serde(rename = "type")]
-    ip_type: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SqlInstanceIps {
-    #[serde(default)]
-    ip_addresses: Vec<SqlIpAddr>,
-}
-
-#[derive(Serialize)]
-struct KmsEncryptReq {
-    plaintext: String,
-}
-
-#[derive(Deserialize)]
-struct KmsEncryptResp {
-    ciphertext: String,
-}
-
-#[derive(Serialize)]
-struct KmsDecryptReq<'a> {
-    ciphertext: &'a str,
-}
-
-#[derive(Deserialize)]
-struct KmsDecryptResp {
-    plaintext: String,
 }
 
 #[derive(Clone)]
@@ -86,10 +46,8 @@ impl GcpAuth {
         &self.client
     }
 
-    /// Obtains a short-lived Google `OAuth2` access token from:
-    /// 1. `GOOGLE_OAUTH_ACCESS_TOKEN` (CI/WIF exported token),
-    /// 2. `gcloud auth application-default print-access-token` / `gcloud auth print-access-token` (laptop ADC or `google-github-actions/auth`),
-    /// 3. GCP GCE/GKE metadata server.
+    /// Obtains a short-lived Google `OAuth2` access token via the official `google-cloud-auth` ADC
+    /// chain (Workload Identity Federation, service account, gcloud ADC, or GCE/GKE metadata server).
     pub async fn access_token(&self) -> Result<String> {
         if let Ok(tok) = std::env::var("GOOGLE_OAUTH_ACCESS_TOKEN")
             && !tok.trim().is_empty()
@@ -97,37 +55,14 @@ impl GcpAuth {
             return Ok(tok.trim().to_string());
         }
 
-        for args in [
-            &["auth", "application-default", "print-access-token"][..],
-            &["auth", "print-access-token"][..],
-        ] {
-            if let Ok(output) = Command::new("gcloud").args(args).output().await
-                && output.status.success()
-            {
-                let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !token.is_empty() {
-                    return Ok(token);
-                }
-            }
-        }
-
-        let resp = self
-            .client
-            .get(METADATA_TOKEN_URL)
-            .header("Metadata-Flavor", "Google")
-            .send()
+        let creds = CredentialsBuilder::default()
+            .build_access_token_credentials()
+            .context("failed to build Google Application Default Credentials")?;
+        let tok = creds
+            .access_token()
             .await
-            .context("failed to obtain GCP OAuth2 token via ADC, gcloud, or metadata server")?;
-
-        if !resp.status().is_success() {
-            bail!(
-                "GCP metadata server returned {} while fetching access token",
-                resp.status()
-            );
-        }
-
-        let body: TokenResp = resp.json().await?;
-        Ok(body.access_token)
+            .context("failed to fetch Google OAuth2 access token")?;
+        Ok(tok.token)
     }
 
     /// Resolves the IAM database username (email without `.gserviceaccount.com` suffix for Cloud SQL IAM auth).
@@ -204,7 +139,7 @@ impl GcpAuth {
         let host = if let Ok(proxy_host) = std::env::var("EVERYD_CLOUDSQL_PROXY_HOST") {
             proxy_host
         } else {
-            self.fetch_cloudsql_ip(project, instance, &token).await?
+            Self::fetch_cloudsql_ip(project, instance).await?
         };
         let port = std::env::var("EVERYD_CLOUDSQL_PORT").unwrap_or_else(|_| "5432".to_string());
 
@@ -223,34 +158,22 @@ impl GcpAuth {
         })
     }
 
-    async fn fetch_cloudsql_ip(
-        &self,
-        project: &str,
-        instance: &str,
-        token: &str,
-    ) -> Result<String> {
-        let endpoint =
-            format!("https://sqladmin.googleapis.com/v1/projects/{project}/instances/{instance}");
-        let resp = self
-            .client
-            .get(&endpoint)
-            .bearer_auth(token)
+    async fn fetch_cloudsql_ip(project: &str, instance: &str) -> Result<String> {
+        let client = SqlInstancesService::builder()
+            .build()
+            .await
+            .context("failed to initialize Google Cloud SQL client")?;
+        let info = client
+            .get()
+            .set_project(project)
+            .set_instance(instance)
             .send()
             .await
-            .with_context(|| {
-                format!("failed to query Cloud SQL Admin API for {project}/{instance}")
-            })?;
+            .with_context(|| format!("failed to fetch Cloud SQL instance {project}/{instance}"))?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            bail!("Cloud SQL Admin API returned {status} for {project}/{instance}: {text}");
-        }
-
-        let info: SqlInstanceIps = resp.json().await?;
         info.ip_addresses
             .iter()
-            .find(|ip| ip.ip_type.as_deref() == Some("PRIVATE"))
+            .find(|ip| ip.r#type == SqlIpAddressType::Private)
             .or_else(|| info.ip_addresses.first())
             .map(|ip| ip.ip_address.clone())
             .ok_or_else(|| {
@@ -258,51 +181,39 @@ impl GcpAuth {
             })
     }
 
-    /// Encrypts a Data Encryption Key (DEK) with Google Cloud KMS.
+    /// Encrypts a Data Encryption Key (DEK) with Google Cloud KMS via `google-cloud-kms-v1`.
     pub async fn kms_encrypt(&self, kms_key: &str, plaintext: &[u8]) -> Result<String> {
-        let token = self.access_token().await?;
-        let url = format!("https://cloudkms.googleapis.com/v1/{kms_key}:encrypt");
-        let resp = self
-            .client
-            .post(&url)
-            .bearer_auth(&token)
-            .json(&KmsEncryptReq {
-                plaintext: B64.encode(plaintext),
-            })
+        let client = KeyManagementService::builder()
+            .build()
+            .await
+            .context("failed to initialize Google Cloud KMS client")?;
+        let resp = client
+            .encrypt()
+            .set_name(kms_key)
+            .set_plaintext(plaintext.to_vec())
             .send()
             .await
-            .context("Cloud KMS encrypt request failed")?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            bail!("Cloud KMS encrypt failed ({status}): {body}");
-        }
-        let out: KmsEncryptResp = resp.json().await?;
-        Ok(out.ciphertext)
+            .context("Cloud KMS encrypt failed")?;
+        Ok(B64.encode(&resp.ciphertext))
     }
 
-    /// Decrypts a Data Encryption Key (DEK) with Google Cloud KMS.
+    /// Decrypts a Data Encryption Key (DEK) with Google Cloud KMS via `google-cloud-kms-v1`.
     pub async fn kms_decrypt(&self, kms_key: &str, ciphertext_b64: &str) -> Result<Vec<u8>> {
-        let token = self.access_token().await?;
-        let url = format!("https://cloudkms.googleapis.com/v1/{kms_key}:decrypt");
-        let resp = self
-            .client
-            .post(&url)
-            .bearer_auth(&token)
-            .json(&KmsDecryptReq {
-                ciphertext: ciphertext_b64,
-            })
+        let ciphertext = B64
+            .decode(ciphertext_b64)
+            .context("invalid base64 ciphertext for Cloud KMS decrypt")?;
+        let client = KeyManagementService::builder()
+            .build()
+            .await
+            .context("failed to initialize Google Cloud KMS client")?;
+        let resp = client
+            .decrypt()
+            .set_name(kms_key)
+            .set_ciphertext(ciphertext)
             .send()
             .await
-            .context("Cloud KMS decrypt request failed")?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            bail!("Cloud KMS decrypt failed ({status}): {body}");
-        }
-        let out: KmsDecryptResp = resp.json().await?;
-        B64.decode(out.plaintext)
-            .context("invalid base64 plaintext returned by Cloud KMS")
+            .context("Cloud KMS decrypt failed")?;
+        Ok(resp.plaintext.to_vec())
     }
 }
 

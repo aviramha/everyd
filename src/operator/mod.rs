@@ -1,4 +1,3 @@
-pub mod docker;
 pub mod gcp;
 
 use crate::gcp::GcpAuth;
@@ -246,14 +245,9 @@ impl OperatorRegistry {
             operators: HashMap::new(),
         };
         reg.register(
-            "docker.everyd.dev/v1",
-            "Container",
-            Arc::new(docker::DockerContainerOperator),
-        );
-        reg.register(
             "gcp.everyd.dev/v1",
             "CloudSqlInstance",
-            Arc::new(gcp::CloudSqlOperator::new(gcp_auth.clone())),
+            Arc::new(gcp::CloudSqlOperator::new()),
         );
         reg.register(
             "gcp.everyd.dev/v1",
