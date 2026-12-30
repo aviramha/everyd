@@ -1,0 +1,7 @@
+/target
+/.git
+/.github
+/*.md
+/examples
+.env
+.DS_Store
