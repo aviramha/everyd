@@ -355,9 +355,10 @@ async fn open_cloudsql_mtls_tunnel(
     let anchors = CertificateDer::pem_slice_iter(ca_pem.as_bytes())
         .map(|res| {
             let cert = res.context("failed to parse Cloud SQL server CA PEM certificate")?;
-            anchor_from_trusted_cert(&cert)
-                .map(TrustAnchor::to_owned)
-                .context("failed to convert Cloud SQL server CA into trust anchor")
+            let anchor = anchor_from_trusted_cert(&cert)
+                .context("failed to convert Cloud SQL server CA into trust anchor")?
+                .to_owned();
+            Ok(anchor)
         })
         .collect::<Result<Vec<_>>>()?;
     if anchors.is_empty() {
