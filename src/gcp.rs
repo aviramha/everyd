@@ -9,7 +9,7 @@ use google_cloud_auth::credentials::Builder as CredentialsBuilder;
 use google_cloud_kms_v1::client::KeyManagementService;
 use google_cloud_sql_v1::{
     client::SqlConnectService,
-    model::{SqlIpAddressType, ip_configuration::CaMode},
+    model::{SqlIpAddressType, connect_settings::CaMode},
 };
 use reqwest::Client;
 use rustls::{
@@ -22,7 +22,6 @@ use rustls::{
         pem::PemObject as _,
     },
 };
-use rustls_webpki::{EndEntityCert, KeyUsage, anchor_from_trusted_cert};
 use serde::Deserialize;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -31,6 +30,7 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
 use tracing::debug;
 use url::Url;
+use webpki::{EndEntityCert, KeyUsage, anchor_from_trusted_cert};
 
 const METADATA_EMAIL_URL: &str =
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email";
@@ -506,22 +506,22 @@ fn format_pem(label: &str, der: &[u8]) -> String {
 /// attribute whose value equals `expected_cn`.
 fn subject_contains_cn(mut input: &[u8], expected_cn: &str) -> bool {
     while !input.is_empty() {
-        let Some((set_tag, mut set_val, rest)) = read_der_tlv(input) else {
+        let Some((rdn_tag, mut rdn_val, rest)) = read_der_tlv(input) else {
             return false;
         };
         input = rest;
-        if set_tag != 0x31 {
+        if rdn_tag != 0x31 {
             continue;
         }
-        while !set_val.is_empty() {
-            let Some((seq_tag, seq_val, set_rest)) = read_der_tlv(set_val) else {
+        while !rdn_val.is_empty() {
+            let Some((attr_tag, attr_val, rdn_rest)) = read_der_tlv(rdn_val) else {
                 return false;
             };
-            set_val = set_rest;
-            if seq_tag != 0x30 {
+            rdn_val = rdn_rest;
+            if attr_tag != 0x30 {
                 continue;
             }
-            let Some((oid_tag, oid_val, after_oid)) = read_der_tlv(seq_val) else {
+            let Some((oid_tag, oid_val, after_oid)) = read_der_tlv(attr_val) else {
                 continue;
             };
             if oid_tag != 0x06 || oid_val != COMMON_NAME_OID {
