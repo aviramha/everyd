@@ -738,6 +738,88 @@ impl Engine {
         }
         Ok(())
     }
+
+    /// Offline validation of `everyd.yaml`, resource manifests, scoping, unique keys,
+    /// `stateStore` URL derivation, `${ref(...)}` / `dependsOn` targets, and DAG acyclicity.
+    pub fn validate(args: &DirArgs) -> Result<()> {
+        let folder = load_folder(&args.dir)?;
+        if folder.resources.is_empty() {
+            bail!("no resource manifests found in {}", args.dir.display());
+        }
+
+        let mut seen_keys: BTreeSet<(String, String, Option<String>, String)> = BTreeSet::new();
+        let mut by_short_ref: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut state_store_count = 0usize;
+
+        for res in &folder.resources {
+            let key = (
+                res.api_version.clone(),
+                res.kind.clone(),
+                res.metadata.namespace.clone(),
+                res.metadata.name.clone(),
+            );
+            if !seen_keys.insert(key) {
+                bail!("duplicate resource manifest `{}`", res.short_ref());
+            }
+
+            if res.metadata.state_store {
+                state_store_count += 1;
+                let _ = derive_state_store_url(res)?;
+            }
+
+            let deps: Vec<String> = extract_dependencies(res).into_iter().collect();
+            by_short_ref.insert(res.short_ref(), deps);
+        }
+
+        if state_store_count > 1 {
+            bail!(
+                "expected at most one resource marked `metadata.stateStore: true`, found {state_store_count}"
+            );
+        }
+
+        for (node, deps) in &by_short_ref {
+            for dep in deps {
+                if !by_short_ref.contains_key(dep) {
+                    bail!("resource `{node}` references unknown dependency `{dep}`");
+                }
+            }
+        }
+
+        // Detect dependency cycles via 3-color DFS (0 = unvisited, 1 = visiting, 2 = done).
+        let mut color: BTreeMap<&str, u8> = BTreeMap::new();
+        for node in by_short_ref.keys() {
+            if color.get(node.as_str()).copied().unwrap_or(0) == 0 {
+                check_cycle(node, &by_short_ref, &mut color)?;
+            }
+        }
+
+        println!(
+            "Validated {} resource(s) in {} (owner: {}).",
+            folder.resources.len(),
+            args.dir.display(),
+            folder.config.name
+        );
+        Ok(())
+    }
+}
+
+fn check_cycle<'a>(
+    node: &'a str,
+    graph: &'a BTreeMap<String, Vec<String>>,
+    color: &mut BTreeMap<&'a str, u8>,
+) -> Result<()> {
+    color.insert(node, 1);
+    if let Some(deps) = graph.get(node) {
+        for dep in deps {
+            match color.get(dep.as_str()).copied().unwrap_or(0) {
+                1 => bail!("dependency cycle detected involving `{node}` -> `{dep}`"),
+                0 => check_cycle(dep, graph, color)?,
+                _ => {}
+            }
+        }
+    }
+    color.insert(node, 2);
+    Ok(())
 }
 
 async fn observe_or_find(

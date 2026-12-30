@@ -46,5 +46,6 @@ async fn main() -> Result<()> {
         Command::Accept(args) => engine.accept(args).await,
         Command::Get(args) => engine.get(args).await,
         Command::Destroy(args) => engine.destroy(args).await,
+        Command::Validate(args) => Engine::validate(args),
     }
 }

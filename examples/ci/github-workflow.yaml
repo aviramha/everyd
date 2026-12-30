@@ -2,23 +2,36 @@
 # Zero static secrets or DB URLs: everyctl resolves the Cloud SQL stateStore directly from resources.yaml
 # and authenticates via GitHub OIDC -> GCP Workload Identity Federation -> Cloud SQL IAM DB auth.
 name: everyd
+
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
-    branches:
-      - main
+    branches: [main]
   schedule:
-    - cron: "0 * * * *"           # hourly one-shot drift check
-permissions:
-  contents: read
-  id-token: write                 # GitHub OIDC JWT exchanged via GCP WIF
-  pull-requests: write            # posts proposed Changes on PRs
+    - cron: "0 * * * *" # hourly one-shot drift check
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
+  # ── propose (PRs and scheduled drift checks) ────────────────────────
+
   propose:
-    if: github.event_name != 'push'
     runs-on: ubuntu-latest
+    if: github.event_name != 'push' && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # GitHub OIDC JWT exchanged via GCP WIF
+      pull-requests: write # posts proposed Changes on PRs
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
@@ -26,11 +39,19 @@ jobs:
       - uses: everyd/setup-everyctl@v1
       - run: everyctl sync --propose --comment ./examples/ci
 
+  # ── apply (merges to main) ──────────────────────────────────────────
+
   apply:
-    if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    if: github.event_name == 'push'
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # GitHub OIDC JWT exchanged via GCP WIF
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}

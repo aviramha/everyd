@@ -47,6 +47,8 @@ pub enum Command {
     Get(GetArgs),
     /// Propose destructive `delete` Changes for all resources owned by a folder (respecting `onDelete: retain`).
     Destroy(DirArgs),
+    /// Validate `everyd.yaml`, resource manifests, scoping, references, dependency DAG, and `stateStore` config.
+    Validate(DirArgs),
 }
 
 #[derive(Debug, Args)]
