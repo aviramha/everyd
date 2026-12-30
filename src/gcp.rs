@@ -503,7 +503,7 @@ fn format_pem(label: &str, der: &[u8]) -> String {
     out
 }
 
-/// Checks whether a raw `ASN.1` DER-encoded X.509 subject RDNSequence contains a `CN` (`2.5.4.3`)
+/// Checks whether a raw `ASN.1` DER-encoded X.509 subject `RDNSequence` contains a `CN` (`2.5.4.3`)
 /// attribute whose value equals `expected_cn`.
 fn subject_contains_cn(mut input: &[u8], expected_cn: &str) -> bool {
     while !input.is_empty() {
