@@ -36,8 +36,14 @@ jobs:
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: everyd-ci-propose@acme-platform.iam.gserviceaccount.com
-      - uses: everyd/setup-everyctl@v1
-      - run: everyctl sync --propose --comment ./examples/ci
+      - name: Run everyctl propose
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" -w /work \
+            -v "$GOOGLE_APPLICATION_CREDENTIALS:$GOOGLE_APPLICATION_CREDENTIALS:ro" \
+            -e GOOGLE_APPLICATION_CREDENTIALS \
+            ghcr.io/aviramha/everyd:<commit-sha> \
+            sync --propose --comment ./examples/ci
 
   # ── apply (merges to main) ──────────────────────────────────────────
 
@@ -56,5 +62,11 @@ jobs:
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: everyd-ci-apply@acme-platform.iam.gserviceaccount.com
-      - uses: everyd/setup-everyctl@v1
-      - run: everyctl sync --apply ./examples/ci
+      - name: Run everyctl apply
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" -w /work \
+            -v "$GOOGLE_APPLICATION_CREDENTIALS:$GOOGLE_APPLICATION_CREDENTIALS:ro" \
+            -e GOOGLE_APPLICATION_CREDENTIALS \
+            ghcr.io/aviramha/everyd:<commit-sha> \
+            sync --apply ./examples/ci

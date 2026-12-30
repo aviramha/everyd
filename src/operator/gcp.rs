@@ -1,15 +1,19 @@
 use super::{BoxFuture, Observed, Operator, OperatorError};
-use crate::gcp::GcpAuth;
+use crate::gcp::{GcpAuth, normalize_cloudsql_iam_user};
 use crate::model::KindSchema;
 use google_cloud_sql_v1::{
-    client::SqlInstancesService,
+    client::{SqlDatabasesService, SqlInstancesService, SqlOperationsService, SqlUsersService},
     model::{
-        DatabaseFlags, DatabaseInstance, IpConfiguration, Settings, SqlAvailabilityType,
-        SqlDatabaseVersion, database_instance::SqlInstanceState,
+        Database, DatabaseFlags, DatabaseInstance, IpConfiguration, Settings, SqlAvailabilityType,
+        SqlDatabaseVersion, User, database_instance::SqlInstanceState, ip_configuration::CaMode,
+        operation::SqlOperationStatus, user::SqlUserType,
     },
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use std::time::Duration;
+
+const MAX_OP_POLLS: usize = 60;
 
 /// Built-in operator for `gcp.everyd.dev/v1` `CloudSqlInstance` backed by the official
 /// `google-cloud-sql-v1` SDK client.
@@ -67,6 +71,9 @@ impl CloudSqlOperator {
         }
 
         let mut ip_cfg = IpConfiguration::new().set_require_ssl(require_ssl);
+        if key.is_some() {
+            ip_cfg = ip_cfg.set_server_ca_mode(CaMode::GoogleManagedCasCa);
+        }
         if let Some(net) = want.get("privateNetwork").and_then(|v| v.as_str()) {
             ip_cfg = ip_cfg.set_private_network(net);
         }
@@ -88,6 +95,192 @@ impl CloudSqlOperator {
         }
         settings
     }
+
+    /// Ensures the target database (`spec.database`, default `"everyd"`) and declared IAM database
+    /// users (`spec.iamUsers`, plus an optional bootstrap principal granted `cloudsqlsuperuser`) exist.
+    pub async fn ensure_database_and_iam_users(
+        project: &str,
+        instance: &str,
+        spec: &Value,
+        bootstrap_principal: Option<&str>,
+    ) -> Result<(), OperatorError> {
+        let db_name = spec
+            .get("database")
+            .and_then(|v| v.as_str())
+            .unwrap_or("everyd");
+
+        let db_client = SqlDatabasesService::builder().build().await.map_err(|e| {
+            OperatorError::Failed(format!("failed to build Cloud SQL databases client: {e}"))
+        })?;
+        let existing_dbs = db_client
+            .list()
+            .set_project(project)
+            .set_instance(instance)
+            .send()
+            .await
+            .map_err(|e| OperatorError::Failed(format!("Cloud SQL database list failed: {e}")))?;
+        if !existing_dbs.items.iter().any(|d| d.name == db_name) {
+            let op = db_client
+                .insert()
+                .set_project(project)
+                .set_instance(instance)
+                .set_body(
+                    Database::new()
+                        .set_name(db_name)
+                        .set_project(project)
+                        .set_instance(instance),
+                )
+                .send()
+                .await
+                .map_err(|e| {
+                    OperatorError::Failed(format!("Cloud SQL database create failed: {e}"))
+                })?;
+            wait_for_operation(project, &op.name).await?;
+        }
+
+        let mut desired_users: Vec<(SqlUserType, String, String)> = Vec::new();
+        if let Some(entries) = spec.get("iamUsers").and_then(Value::as_array) {
+            for entry in entries {
+                let Some(principal) = entry.get("principal").and_then(Value::as_str) else {
+                    continue;
+                };
+                let role = entry
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("everyd_proposer");
+                let (user_type, name) = parse_iam_principal(principal);
+                desired_users.push((user_type, name, role.to_string()));
+            }
+        }
+        if let Some(bootstrap) = bootstrap_principal {
+            let (user_type, name) = parse_iam_principal(bootstrap);
+            if !desired_users.iter().any(|(_, n, _)| n == &name) {
+                desired_users.push((user_type, name, "everyd_admin".to_string()));
+            }
+        }
+
+        if desired_users.is_empty() {
+            return Ok(());
+        }
+
+        let user_client = SqlUsersService::builder().build().await.map_err(|e| {
+            OperatorError::Failed(format!("failed to build Cloud SQL users client: {e}"))
+        })?;
+        let existing_users = user_client
+            .list()
+            .set_project(project)
+            .set_instance(instance)
+            .send()
+            .await
+            .map_err(|e| OperatorError::Failed(format!("Cloud SQL user list failed: {e}")))?;
+
+        for (user_type, name, role) in desired_users {
+            if existing_users.items.iter().any(|u| u.name == name) {
+                continue;
+            }
+            let mut body = User::new()
+                .set_name(&name)
+                .set_project(project)
+                .set_instance(instance)
+                .set_type(user_type);
+            if role == "everyd_admin" {
+                body = body.set_database_roles(["cloudsqlsuperuser"]);
+            }
+            let op = user_client
+                .insert()
+                .set_project(project)
+                .set_instance(instance)
+                .set_body(body)
+                .send()
+                .await
+                .map_err(|e| {
+                    OperatorError::Failed(format!("Cloud SQL user create failed for `{name}`: {e}"))
+                })?;
+            wait_for_operation(project, &op.name).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Extracts `(normalized_db_username, role)` pairs from `spec.iamUsers` for SQL `GRANT` provisioning.
+#[must_use]
+pub fn parse_iam_users_for_grants(spec: &Value) -> Vec<(String, String)> {
+    let Some(entries) = spec.get("iamUsers").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let principal = entry.get("principal").and_then(Value::as_str)?;
+            let role = entry.get("role").and_then(Value::as_str)?;
+            let (_, name) = parse_iam_principal(principal);
+            Some((name, role.to_string()))
+        })
+        .collect()
+}
+
+fn parse_iam_principal(principal: &str) -> (SqlUserType, String) {
+    if let Some(email) = principal.strip_prefix("serviceAccount:") {
+        (
+            SqlUserType::CloudIamServiceAccount,
+            normalize_cloudsql_iam_user(email),
+        )
+    } else if let Some(email) = principal.strip_prefix("group:") {
+        (SqlUserType::CloudIamGroup, email.to_string())
+    } else {
+        let email = principal.strip_prefix("user:").unwrap_or(principal);
+        if email.ends_with(".gserviceaccount.com") {
+            (
+                SqlUserType::CloudIamServiceAccount,
+                normalize_cloudsql_iam_user(email),
+            )
+        } else {
+            (SqlUserType::CloudIamUser, email.to_string())
+        }
+    }
+}
+
+async fn wait_for_operation(project: &str, op_name: &str) -> Result<(), OperatorError> {
+    if op_name.is_empty() {
+        return Ok(());
+    }
+    let client = SqlOperationsService::builder().build().await.map_err(|e| {
+        OperatorError::Failed(format!("failed to build Cloud SQL operations client: {e}"))
+    })?;
+
+    let mut delay = Duration::from_secs(1);
+    for _ in 0..MAX_OP_POLLS {
+        let op = client
+            .get()
+            .set_project(project)
+            .set_operation(op_name)
+            .send()
+            .await
+            .map_err(|e| {
+                OperatorError::Failed(format!("Cloud SQL operation poll failed ({op_name}): {e}"))
+            })?;
+        if op.status == SqlOperationStatus::Done {
+            if let Some(errs) = op.error
+                && !errs.errors.is_empty()
+            {
+                let msg = errs
+                    .errors
+                    .iter()
+                    .map(|e| format!("{}: {}", e.code, e.message))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(OperatorError::Failed(format!(
+                    "Cloud SQL operation {op_name} failed: {msg}"
+                )));
+            }
+            return Ok(());
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(15));
+    }
+    Err(OperatorError::Failed(format!(
+        "timed out waiting for Cloud SQL operation `{op_name}`"
+    )))
 }
 
 impl Operator for CloudSqlOperator {
@@ -98,14 +291,14 @@ impl Operator for CloudSqlOperator {
                 "region".to_string(),
                 "engine".to_string(),
             ],
-            sensitive_fields: vec!["status.url".to_string()],
+            sensitive_fields: Vec::new(),
         }
     }
 
     fn observe<'a>(
         &'a self,
         id: &'a str,
-        _spec_hint: &'a Value,
+        spec_hint: &'a Value,
     ) -> BoxFuture<'a, Result<Observed, OperatorError>> {
         Box::pin(async move {
             let (project, instance) = Self::parse_id(id)?;
@@ -158,24 +351,77 @@ impl Operator for CloudSqlOperator {
                 .to_string();
             let state_name = info.state.name().unwrap_or("UNKNOWN").to_string();
             let ready = info.state == SqlInstanceState::Runnable;
+            let db_name = spec_hint
+                .get("database")
+                .and_then(Value::as_str)
+                .unwrap_or("everyd");
 
-            let spec = json!({
-                "project": proj,
-                "region": info.region,
-                "engine": engine,
-                "highAvailability": ha,
-                "iamAuth": iam_auth,
-                "requireSsl": require_ssl,
-                "connectorOnly": connector_only,
-            });
+            let mut spec_map = Map::new();
+            spec_map.insert("project".to_string(), json!(proj));
+            spec_map.insert("region".to_string(), json!(info.region));
+            spec_map.insert("engine".to_string(), json!(engine));
+            spec_map.insert("highAvailability".to_string(), json!(ha));
+            spec_map.insert("iamAuth".to_string(), json!(iam_auth));
+            spec_map.insert("requireSsl".to_string(), json!(require_ssl));
+            spec_map.insert("connectorOnly".to_string(), json!(connector_only));
+
+            if let Some(s) = settings {
+                if !s.tier.is_empty() {
+                    spec_map.insert("tier".to_string(), json!(s.tier));
+                }
+                if let Some(ip) = s.ip_configuration.as_ref()
+                    && !ip.private_network.is_empty()
+                {
+                    spec_map.insert("privateNetwork".to_string(), json!(ip.private_network));
+                }
+            }
+
+            if spec_hint.get("database").is_some()
+                && let Ok(db_client) = SqlDatabasesService::builder().build().await
+                && let Ok(dbs) = db_client
+                    .list()
+                    .set_project(project)
+                    .set_instance(instance)
+                    .send()
+                    .await
+                && dbs.items.iter().any(|d| d.name == db_name)
+            {
+                spec_map.insert("database".to_string(), json!(db_name));
+            }
+
+            if let Some(desired_users) = spec_hint.get("iamUsers").and_then(Value::as_array)
+                && let Ok(user_client) = SqlUsersService::builder().build().await
+                && let Ok(users) = user_client
+                    .list()
+                    .set_project(project)
+                    .set_instance(instance)
+                    .send()
+                    .await
+            {
+                let present: Vec<Value> = desired_users
+                    .iter()
+                    .filter(|entry| {
+                        entry
+                            .get("principal")
+                            .and_then(Value::as_str)
+                            .is_some_and(|p| {
+                                let (_, name) = parse_iam_principal(p);
+                                users.items.iter().any(|u| u.name == name)
+                            })
+                    })
+                    .cloned()
+                    .collect();
+                spec_map.insert("iamUsers".to_string(), Value::Array(present));
+            }
+
             let status = json!({
                 "state": state_name,
                 "connectionName": conn_name,
-                "url": format!("cloudsql://{conn_name}/everyd?auth=gcp-iam"),
+                "url": format!("cloudsql://{conn_name}/{db_name}?auth=gcp-iam"),
             });
 
             Ok(Observed {
-                spec,
+                spec: Value::Object(spec_map),
                 status,
                 ready,
             })
@@ -210,13 +456,16 @@ impl Operator for CloudSqlOperator {
                 .set_settings(Self::build_settings(Some(key), want));
 
             let client = Self::client().await?;
-            client
+            let op = client
                 .insert()
                 .set_project(project)
                 .set_body(body)
                 .send()
                 .await
                 .map_err(|e| OperatorError::Failed(format!("Cloud SQL create failed: {e}")))?;
+
+            wait_for_operation(project, &op.name).await?;
+            Self::ensure_database_and_iam_users(project, name, want, None).await?;
 
             Ok(format!("{project}/{name}"))
         })
@@ -232,7 +481,7 @@ impl Operator for CloudSqlOperator {
             let body = DatabaseInstance::new().set_settings(Self::build_settings(None, want));
 
             let client = Self::client().await?;
-            client
+            let op = client
                 .patch()
                 .set_project(project)
                 .set_instance(instance)
@@ -240,6 +489,9 @@ impl Operator for CloudSqlOperator {
                 .send()
                 .await
                 .map_err(|e| OperatorError::Failed(format!("Cloud SQL update failed: {e}")))?;
+
+            wait_for_operation(project, &op.name).await?;
+            Self::ensure_database_and_iam_users(project, instance, want, None).await?;
             Ok(())
         })
     }

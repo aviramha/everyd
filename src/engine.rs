@@ -7,7 +7,10 @@ use crate::model::{
     ApprovalMode, CORE_API_VERSION, ChangeAction, ChangeDecision, ChangePhase, ChangeReason,
     KindSchema, OnDelete, ResourceManifest, StoredChange, StoredResource,
 };
-use crate::operator::{Operator, OperatorError, OperatorRegistry};
+use crate::operator::{
+    Operator, OperatorError, OperatorRegistry,
+    gcp::{CloudSqlOperator, parse_iam_users_for_grants},
+};
 use crate::store::{Store, UpsertChangeInput};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -18,7 +21,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 const DEFAULT_LEASE_SECONDS: i64 = 120;
-const MAX_READINESS_POLLS: usize = 30;
+const MAX_READINESS_POLLS: usize = 60;
 
 pub struct RuntimeConfig {
     pub database_url_override: Option<String>,
@@ -57,7 +60,7 @@ impl Engine {
 
         let resolved = self.gcp.resolve_cloudsql_url(&raw_url).await?;
         info!(database = %resolved.display_name, "connected to state store");
-        let store = Store::connect(&resolved.postgres_url).await?;
+        let store = Store::connect(&resolved).await?;
         store.migrate().await?;
 
         let kms_key = self
@@ -116,7 +119,35 @@ impl Engine {
 
         wait_until_ready(op.as_ref(), &ext_id, &state_manifest.spec).await?;
 
+        let is_cloudsql = state_manifest.api_version == "gcp.everyd.dev/v1"
+            && state_manifest.kind == "CloudSqlInstance";
+        let using_cloudsql_auth = self
+            .cfg
+            .database_url_override
+            .as_deref()
+            .is_none_or(|u| u.starts_with("cloudsql://"));
+        if is_cloudsql
+            && using_cloudsql_auth
+            && let Some(project) = state_manifest.spec.get("project").and_then(Value::as_str)
+        {
+            let token = self.gcp.access_token().await?;
+            let iam_user = self.gcp.iam_db_username(&token).await?;
+            CloudSqlOperator::ensure_database_and_iam_users(
+                project,
+                &state_manifest.metadata.name,
+                &state_manifest.spec,
+                Some(&iam_user),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+
         let (store, encryptor) = self.open_store(&folder).await?;
+        if is_cloudsql {
+            store
+                .provision_iam_roles(&parse_iam_users_for_grants(&state_manifest.spec))
+                .await?;
+        }
         let obs = op
             .observe(&ext_id, &state_manifest.spec)
             .await

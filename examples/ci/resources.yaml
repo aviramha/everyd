@@ -80,5 +80,5 @@ spec:
   image: ghcr.io/acme/shop-api:1.4.0
   port: 8080
   env:
-    DATABASE_URL: ${ref("CloudSqlInstance/orders").status.url}  # sensitive: encrypted in PostgreSQL
+    DATABASE_URL: ${ref("CloudSqlInstance/orders").status.url}  # resolved from CloudSqlInstance/orders status.url
     PORT: "8080"
