@@ -22,6 +22,7 @@ jobs:
   # ── lint and format ─────────────────────────────────────────────────
 
   lint:
+    name: Lint
     runs-on: ubuntu-latest
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     timeout-minutes: 15
@@ -53,6 +54,7 @@ jobs:
   # ── build and validate ──────────────────────────────────────────────
 
   build:
+    name: Build
     runs-on: ubuntu-latest
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     timeout-minutes: 20
