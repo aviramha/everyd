@@ -13,14 +13,6 @@ pub struct Cli {
     #[arg(long, env = "EVERYD_DATABASE_URL", global = true)]
     pub database_url: Option<String>,
 
-    /// Cloud KMS key resource name for envelope encryption of sensitive fields.
-    #[arg(long, env = "EVERYD_KMS_KEY", global = true)]
-    pub kms_key: Option<String>,
-
-    /// Base64-encoded 32-byte local key for AES-256-GCM envelope encryption when Cloud KMS is not configured.
-    #[arg(long, env = "EVERYD_ENCRYPTION_KEY", global = true)]
-    pub encryption_key: Option<String>,
-
     /// Actor recorded in Change audit columns.
     #[arg(long, env = "EVERYD_ACTOR", global = true)]
     pub actor: Option<String>,

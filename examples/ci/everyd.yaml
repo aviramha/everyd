@@ -1,4 +1,2 @@
 name: shop-prod
 namespace: shop-prod
-# Optional: only required for operators that manage secret fields (CloudSqlInstance IAM URLs are not secret).
-kmsKey: projects/acme-platform/locations/us-central1/keyRings/everyd/cryptoKeys/state

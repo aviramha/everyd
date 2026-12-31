@@ -6,7 +6,6 @@ use aws_lc_rs::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use google_cloud_auth::credentials::Builder as CredentialsBuilder;
-use google_cloud_kms_v1::client::KeyManagementService;
 use google_cloud_sql_v1::{
     client::SqlConnectService,
     model::{SqlIpAddressType, connect_settings::CaMode},
@@ -278,41 +277,6 @@ impl GcpAuth {
             display_name: format!("cloudsql://{instance_conn_name}/{db_name} ({iam_user})"),
             tunnel,
         })
-    }
-
-    /// Encrypts a Data Encryption Key (DEK) with Google Cloud KMS via `google-cloud-kms-v1`.
-    pub async fn kms_encrypt(&self, kms_key: &str, plaintext: &[u8]) -> Result<String> {
-        let client = KeyManagementService::builder()
-            .build()
-            .await
-            .context("failed to initialize Google Cloud KMS client")?;
-        let resp = client
-            .encrypt()
-            .set_name(kms_key)
-            .set_plaintext(plaintext.to_vec())
-            .send()
-            .await
-            .context("Cloud KMS encrypt failed")?;
-        Ok(B64.encode(&resp.ciphertext))
-    }
-
-    /// Decrypts a Data Encryption Key (DEK) with Google Cloud KMS via `google-cloud-kms-v1`.
-    pub async fn kms_decrypt(&self, kms_key: &str, ciphertext_b64: &str) -> Result<Vec<u8>> {
-        let ciphertext = B64
-            .decode(ciphertext_b64)
-            .context("invalid base64 ciphertext for Cloud KMS decrypt")?;
-        let client = KeyManagementService::builder()
-            .build()
-            .await
-            .context("failed to initialize Google Cloud KMS client")?;
-        let resp = client
-            .decrypt()
-            .set_name(kms_key)
-            .set_ciphertext(ciphertext)
-            .send()
-            .await
-            .context("Cloud KMS decrypt failed")?;
-        Ok(resp.plaintext.to_vec())
     }
 }
 

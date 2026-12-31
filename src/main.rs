@@ -1,5 +1,4 @@
 mod cli;
-mod crypto;
 mod diff;
 mod engine;
 mod gcp;
@@ -32,8 +31,6 @@ async fn main() -> Result<()> {
 
     let engine = Engine::new(RuntimeConfig {
         database_url_override: cli.database_url,
-        kms_key_override: cli.kms_key,
-        encryption_key: cli.encryption_key,
         actor,
     });
 

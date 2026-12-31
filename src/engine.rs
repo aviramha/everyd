@@ -1,11 +1,10 @@
 use crate::cli::{BootstrapArgs, DecisionArgs, DirArgs, GetArgs, GetKind, OutputFormat, SyncArgs};
-use crate::crypto::Encryptor;
 use crate::diff::{compute_change_hash, compute_field_diff};
 use crate::gcp::{GcpAuth, derive_state_store_url};
 use crate::manifest::{LoadedFolder, extract_dependencies, load_folder, resolve_spec_refs};
 use crate::model::{
     ApprovalMode, CORE_API_VERSION, ChangeAction, ChangeDecision, ChangePhase, ChangeReason,
-    KindSchema, OnDelete, ResourceManifest, StoredChange, StoredResource,
+    OnDelete, ResourceManifest, StoredChange, StoredResource,
 };
 use crate::operator::{
     Operator, OperatorError, OperatorRegistry,
@@ -25,8 +24,6 @@ const MAX_READINESS_POLLS: usize = 60;
 
 pub struct RuntimeConfig {
     pub database_url_override: Option<String>,
-    pub kms_key_override: Option<String>,
-    pub encryption_key: Option<String>,
     pub actor: String,
 }
 
@@ -44,7 +41,7 @@ impl Engine {
         Self { cfg, gcp, registry }
     }
 
-    async fn open_store(&self, folder: &LoadedFolder) -> Result<(Store, Encryptor)> {
+    async fn open_store(&self, folder: &LoadedFolder) -> Result<Store> {
         let raw_url = if let Some(url) = &self.cfg.database_url_override {
             url.clone()
         } else {
@@ -63,14 +60,7 @@ impl Engine {
         let store = Store::connect(&resolved).await?;
         store.migrate().await?;
 
-        let kms_key = self
-            .cfg
-            .kms_key_override
-            .clone()
-            .or_else(|| folder.config.kms_key.clone());
-        let encryptor =
-            Encryptor::from_config(kms_key, self.cfg.encryption_key.clone(), self.gcp.clone())?;
-        Ok((store, encryptor))
+        Ok(store)
     }
 
     /// Bootstraps the PostgreSQL marked `metadata.stateStore: true`, runs migrations, and adopts it via `Find(key)`.
@@ -142,7 +132,7 @@ impl Engine {
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
 
-        let (store, encryptor) = self.open_store(&folder).await?;
+        let store = self.open_store(&folder).await?;
         if is_cloudsql {
             store
                 .provision_iam_roles(&parse_iam_users_for_grants(&state_manifest.spec))
@@ -152,10 +142,6 @@ impl Engine {
             .observe(&ext_id, &state_manifest.spec)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let schema = op.schema();
-        let enc_status = encryptor
-            .encrypt_sensitive(&obs.status, &schema.sensitive_fields)
-            .await?;
 
         let stored = store
             .ensure_resource(
@@ -170,7 +156,7 @@ impl Engine {
                 &stored,
                 Some(&ext_id),
                 Some(&obs.spec),
-                &enc_status,
+                &obs.status,
                 obs.ready,
             )
             .await?;
@@ -185,7 +171,7 @@ impl Engine {
     /// One-shot reconcile (`--propose` or `--apply`): observes live state, upserts Changes, and executes approved Changes.
     pub async fn sync(&self, args: &SyncArgs) -> Result<()> {
         let folder = load_folder(&args.dir)?;
-        let (store, encryptor) = self.open_store(&folder).await?;
+        let store = self.open_store(&folder).await?;
         let batch_id = Uuid::now_v7();
 
         // 1. Ensure all declared resources exist in PostgreSQL and build lookup for dependency wiring.
@@ -221,7 +207,7 @@ impl Engine {
 
         // 3. Observe live state & upsert Changes for every non-core resource.
         let mut emitted_changes: Vec<StoredChange> = Vec::new();
-        let ref_docs = build_ref_lookup(&by_short_ref, &encryptor, &self.registry).await?;
+        let ref_docs = build_ref_lookup(&by_short_ref);
 
         for manifest in &folder.resources {
             if manifest.api_version == CORE_API_VERSION {
@@ -241,26 +227,14 @@ impl Engine {
             let schema = op.schema();
 
             // Observe live state (adopting by Find(key) if external_id not yet recorded).
-            // Read-only `--propose` runs never touch or overwrite encrypted sensitive fields.
             let (ext_id, observed) = observe_or_find(op.as_ref(), &stored).await?;
             if let Some(obs) = &observed {
-                let stored_status = if args.apply {
-                    encryptor
-                        .encrypt_sensitive(&obs.status, &schema.sensitive_fields)
-                        .await?
-                } else {
-                    Encryptor::strip_or_preserve_sensitive(
-                        &obs.status,
-                        &stored.status,
-                        &schema.sensitive_fields,
-                    )
-                };
                 store
                     .record_observation(
                         &stored,
                         ext_id.as_deref(),
                         Some(&obs.spec),
-                        &stored_status,
+                        &obs.status,
                         obs.ready,
                     )
                     .await?;
@@ -393,7 +367,7 @@ impl Engine {
 
         // 5. If `--apply`, claim and execute all approved Changes in PostgreSQL DAG order.
         if args.apply {
-            self.drain_approved_changes(&store, &encryptor).await?;
+            self.drain_approved_changes(&store).await?;
         }
 
         // 6. Print summary (plain table or PR markdown comment).
@@ -406,7 +380,7 @@ impl Engine {
         Ok(())
     }
 
-    async fn drain_approved_changes(&self, store: &Store, encryptor: &Encryptor) -> Result<()> {
+    async fn drain_approved_changes(&self, store: &Store) -> Result<()> {
         while let Some(change) = store
             .claim_next_approved_change(DEFAULT_LEASE_SECONDS)
             .await?
@@ -431,11 +405,11 @@ impl Engine {
                 .into_iter()
                 .map(|r| (r.short_ref(), r))
                 .collect();
-            let ref_docs = build_ref_lookup(&by_ref, encryptor, &self.registry).await?;
+            let ref_docs = build_ref_lookup(&by_ref);
             let want = resolve_spec_refs(&resource.spec, &ref_docs)?;
 
             let exec_result = self
-                .execute_one_change(store, encryptor, op.as_ref(), &resource, &change, &want)
+                .execute_one_change(store, op.as_ref(), &resource, &change, &want)
                 .await;
 
             match exec_result {
@@ -460,13 +434,11 @@ impl Engine {
     async fn execute_one_change(
         &self,
         store: &Store,
-        encryptor: &Encryptor,
         op: &dyn Operator,
         resource: &StoredResource,
         change: &StoredChange,
         want: &Value,
     ) -> Result<()> {
-        let schema = op.schema();
         let key = resource.crash_safety_key();
 
         match change.action.as_str() {
@@ -483,15 +455,12 @@ impl Engine {
                     Err(e) => return Err(anyhow::anyhow!("{e}")),
                 };
                 let obs = wait_until_ready(op, &ext_id, want).await?;
-                let enc_status = encryptor
-                    .encrypt_sensitive(&obs.status, &schema.sensitive_fields)
-                    .await?;
                 store
                     .record_observation(
                         resource,
                         Some(&ext_id),
                         Some(&obs.spec),
-                        &enc_status,
+                        &obs.status,
                         obs.ready,
                     )
                     .await?;
@@ -505,15 +474,12 @@ impl Engine {
                     .await
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 let obs = wait_until_ready(op, ext_id, want).await?;
-                let enc_status = encryptor
-                    .encrypt_sensitive(&obs.status, &schema.sensitive_fields)
-                    .await?;
                 store
                     .record_observation(
                         resource,
                         Some(ext_id),
                         Some(&obs.spec),
-                        &enc_status,
+                        &obs.status,
                         obs.ready,
                     )
                     .await?;
@@ -532,15 +498,12 @@ impl Engine {
                     .await
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 let obs = wait_until_ready(op, &new_id, want).await?;
-                let enc_status = encryptor
-                    .encrypt_sensitive(&obs.status, &schema.sensitive_fields)
-                    .await?;
                 store
                     .record_observation(
                         resource,
                         Some(&new_id),
                         Some(&obs.spec),
-                        &enc_status,
+                        &obs.status,
                         obs.ready,
                     )
                     .await?;
@@ -562,7 +525,7 @@ impl Engine {
 
     pub async fn diff(&self, args: &DirArgs) -> Result<()> {
         let folder = load_folder(&args.dir)?;
-        let (store, _) = self.open_store(&folder).await?;
+        let store = self.open_store(&folder).await?;
         let mut any = false;
 
         for manifest in &folder.resources {
@@ -602,7 +565,7 @@ impl Engine {
 
     pub async fn approve(&self, args: &DecisionArgs) -> Result<()> {
         let folder = load_folder(&args.dir)?;
-        let (store, _) = self.open_store(&folder).await?;
+        let store = self.open_store(&folder).await?;
         let ns = args
             .namespace
             .as_deref()
@@ -622,7 +585,7 @@ impl Engine {
 
     pub async fn reject(&self, args: &DecisionArgs) -> Result<()> {
         let folder = load_folder(&args.dir)?;
-        let (store, _) = self.open_store(&folder).await?;
+        let store = self.open_store(&folder).await?;
         let ns = args
             .namespace
             .as_deref()
@@ -642,7 +605,7 @@ impl Engine {
 
     pub async fn accept(&self, args: &DecisionArgs) -> Result<()> {
         let folder = load_folder(&args.dir)?;
-        let (store, _) = self.open_store(&folder).await?;
+        let store = self.open_store(&folder).await?;
         let ns = args
             .namespace
             .as_deref()
@@ -662,7 +625,7 @@ impl Engine {
 
     pub async fn get(&self, args: &GetArgs) -> Result<()> {
         let folder = load_folder(&args.dir)?;
-        let (store, _) = self.open_store(&folder).await?;
+        let store = self.open_store(&folder).await?;
         let ns = args.namespace.as_deref();
 
         match args.kind {
@@ -720,7 +683,7 @@ impl Engine {
 
     pub async fn destroy(&self, args: &DirArgs) -> Result<()> {
         let folder = load_folder(&args.dir)?;
-        let (store, _) = self.open_store(&folder).await?;
+        let store = self.open_store(&folder).await?;
         let batch_id = Uuid::now_v7();
         let owned = store
             .list_resources(None, Some(&folder.config.name))
@@ -899,30 +862,19 @@ async fn wait_until_ready(
     bail!("timed out waiting for external object `{external_id}` to become ready")
 }
 
-async fn build_ref_lookup(
-    resources: &BTreeMap<String, StoredResource>,
-    encryptor: &Encryptor,
-    registry: &OperatorRegistry,
-) -> Result<BTreeMap<String, Value>> {
+fn build_ref_lookup(resources: &BTreeMap<String, StoredResource>) -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
     for (k, r) in resources {
-        let schema = registry
-            .get(&r.api_version, &r.kind)
-            .map_or_else(KindSchema::default, |op| op.schema());
-        let decrypted_status = encryptor
-            .decrypt_sensitive(&r.status, &schema.sensitive_fields)
-            .await
-            .unwrap_or_else(|_| r.status.clone());
         out.insert(
             k.clone(),
             json!({
                 "metadata": r.metadata,
                 "spec": r.spec,
-                "status": decrypted_status,
+                "status": r.status,
             }),
         );
     }
-    Ok(out)
+    out
 }
 
 fn print_changes_table(changes: &[StoredChange]) {

@@ -11,7 +11,6 @@ pub const CORE_API_VERSION: &str = "core.everyd.dev/v1";
 pub struct FolderConfig {
     pub name: String,
     pub namespace: Option<String>,
-    pub kms_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
