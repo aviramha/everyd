@@ -4,7 +4,7 @@ use crate::gcp::{GcpAuth, derive_state_store_url};
 use crate::manifest::{LoadedFolder, extract_dependencies, load_folder, resolve_spec_refs};
 use crate::model::{
     ApprovalMode, CORE_API_VERSION, ChangeAction, ChangeDecision, ChangePhase, ChangeReason,
-    OnDelete, ResourceManifest, StoredChange, StoredResource,
+    KindSchema, OnDelete, ResourceManifest, StoredChange, StoredResource,
 };
 use crate::operator::{
     Operator, OperatorError, OperatorRegistry,
