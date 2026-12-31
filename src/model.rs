@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 pub const CORE_API_VERSION: &str = "core.everyd.dev/v1";
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FolderConfig {
     pub name: String,

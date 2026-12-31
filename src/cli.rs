@@ -23,7 +23,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Bootstrap the PostgreSQL resource marked `metadata.stateStore: true`, run migrations, and adopt it.
+    /// Bootstrap a PostgreSQL state store (from manifests, or zero-file via `--gcp --gcp-project`).
     Bootstrap(BootstrapArgs),
     /// One-shot reconcile: observe live state, upsert Changes, and optionally apply approved Changes.
     Sync(SyncArgs),
@@ -52,9 +52,42 @@ pub struct DirArgs {
 
 #[derive(Debug, Args)]
 pub struct BootstrapArgs {
-    /// Directory containing `everyd.yaml` and a `metadata.stateStore: true` manifest.
+    /// Directory containing `everyd.yaml` and a `metadata.stateStore: true` manifest
+    /// (or destination directory when `--gcp --write` is used).
     #[arg(default_value = ".")]
     pub dir: PathBuf,
+
+    /// Bootstrap a GCP Cloud SQL PostgreSQL state store directly without existing manifest files.
+    #[arg(long)]
+    pub gcp: bool,
+
+    /// GCP project ID for `--gcp` bootstrap.
+    #[arg(long, env = "GOOGLE_CLOUD_PROJECT", requires = "gcp")]
+    pub gcp_project: Option<String>,
+
+    /// GCP region for `--gcp` bootstrap.
+    #[arg(long, default_value = "us-central1", requires = "gcp")]
+    pub gcp_region: String,
+
+    /// Cloud SQL instance name for `--gcp` bootstrap.
+    #[arg(long, default_value = "everyd-state", requires = "gcp")]
+    pub instance: String,
+
+    /// Cloud SQL machine tier for `--gcp` bootstrap.
+    #[arg(long, default_value = "db-custom-2-7680", requires = "gcp")]
+    pub tier: String,
+
+    /// Logical folder/namespace name for `--gcp` bootstrap.
+    #[arg(long, default_value = "everyd", requires = "gcp")]
+    pub name: String,
+
+    /// Disable regional high availability (use a zonal instance) for `--gcp` bootstrap.
+    #[arg(long, requires = "gcp")]
+    pub no_ha: bool,
+
+    /// Write generated `everyd.yaml` and `resources.yaml` into `<dir>` after `--gcp` bootstrap.
+    #[arg(long, requires = "gcp")]
+    pub write: bool,
 }
 
 #[derive(Debug, Args)]

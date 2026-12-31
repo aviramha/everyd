@@ -4,7 +4,7 @@ use crate::gcp::{GcpAuth, derive_state_store_url};
 use crate::manifest::{LoadedFolder, extract_dependencies, load_folder, resolve_spec_refs};
 use crate::model::{
     ApprovalMode, CORE_API_VERSION, ChangeAction, ChangeDecision, ChangePhase, ChangeReason,
-    KindSchema, OnDelete, ResourceManifest, StoredChange, StoredResource,
+    FolderConfig, KindSchema, Metadata, OnDelete, ResourceManifest, StoredChange, StoredResource,
 };
 use crate::operator::{
     Operator, OperatorError, OperatorRegistry,
@@ -41,10 +41,21 @@ impl Engine {
         Self { cfg, gcp, registry }
     }
 
-    async fn open_store(&self, folder: &LoadedFolder) -> Result<Store> {
+    fn load_optional_folder(&self, dir: &Path) -> Result<Option<LoadedFolder>> {
+        if self.cfg.database_url_override.is_some() {
+            Ok(load_folder(dir).ok())
+        } else {
+            load_folder(dir).map(Some)
+        }
+    }
+
+    async fn open_store(&self, folder: Option<&LoadedFolder>) -> Result<Store> {
         let raw_url = if let Some(url) = &self.cfg.database_url_override {
             url.clone()
         } else {
+            let folder = folder.context(
+                "no --database-url / EVERYD_DATABASE_URL set and no manifest folder loaded",
+            )?;
             let state_store = folder
                 .resources
                 .iter()
@@ -63,9 +74,17 @@ impl Engine {
         Ok(store)
     }
 
-    /// Bootstraps the PostgreSQL marked `metadata.stateStore: true`, runs migrations, and adopts it via `Find(key)`.
+    /// Bootstraps the PostgreSQL marked `metadata.stateStore: true` (or synthesizes one via
+    /// `--gcp --gcp-project`), runs migrations, and adopts it via `Find(key)`.
     pub async fn bootstrap(&self, args: &BootstrapArgs) -> Result<()> {
-        let folder = load_folder(&args.dir)?;
+        let folder = if args.gcp {
+            if args.write {
+                ensure_no_existing_manifests(&args.dir)?;
+            }
+            build_gcp_bootstrap_folder(args)?
+        } else {
+            load_folder(&args.dir)?
+        };
         let state_manifest = folder
             .resources
             .iter()
@@ -132,7 +151,7 @@ impl Engine {
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
 
-        let store = self.open_store(&folder).await?;
+        let store = self.open_store(Some(&folder)).await?;
         if is_cloudsql {
             store
                 .provision_iam_roles(&parse_iam_users_for_grants(&state_manifest.spec))
@@ -165,13 +184,31 @@ impl Engine {
             "Initialized schema and adopted {} into PostgreSQL.",
             state_manifest.short_ref()
         );
+
+        let state_url = if let Some(url) = &self.cfg.database_url_override {
+            url.clone()
+        } else {
+            derive_state_store_url(state_manifest)?
+        };
+        println!("State store URL: {state_url}");
+
+        if args.gcp && args.write {
+            write_bootstrap_manifests(&args.dir, &folder)?;
+            println!(
+                "Wrote {} and {}",
+                args.dir.join("everyd.yaml").display(),
+                args.dir.join("resources.yaml").display()
+            );
+        } else if args.gcp {
+            println!("Inspect with: EVERYD_DATABASE_URL='{state_url}' everyctl get resources");
+        }
         Ok(())
     }
 
     /// One-shot reconcile (`--propose` or `--apply`): observes live state, upserts Changes, and executes approved Changes.
     pub async fn sync(&self, args: &SyncArgs) -> Result<()> {
         let folder = load_folder(&args.dir)?;
-        let store = self.open_store(&folder).await?;
+        let store = self.open_store(Some(&folder)).await?;
         let batch_id = Uuid::now_v7();
 
         // 1. Ensure all declared resources exist in PostgreSQL and build lookup for dependency wiring.
@@ -525,7 +562,7 @@ impl Engine {
 
     pub async fn diff(&self, args: &DirArgs) -> Result<()> {
         let folder = load_folder(&args.dir)?;
-        let store = self.open_store(&folder).await?;
+        let store = self.open_store(Some(&folder)).await?;
         let mut any = false;
 
         for manifest in &folder.resources {
@@ -564,12 +601,12 @@ impl Engine {
     }
 
     pub async fn approve(&self, args: &DecisionArgs) -> Result<()> {
-        let folder = load_folder(&args.dir)?;
-        let store = self.open_store(&folder).await?;
+        let folder = self.load_optional_folder(&args.dir)?;
+        let store = self.open_store(folder.as_ref()).await?;
         let ns = args
             .namespace
             .as_deref()
-            .or(folder.config.namespace.as_deref());
+            .or_else(|| folder.as_ref().and_then(|f| f.config.namespace.as_deref()));
         let approved = store
             .approve_changes(
                 ns,
@@ -584,12 +621,12 @@ impl Engine {
     }
 
     pub async fn reject(&self, args: &DecisionArgs) -> Result<()> {
-        let folder = load_folder(&args.dir)?;
-        let store = self.open_store(&folder).await?;
+        let folder = self.load_optional_folder(&args.dir)?;
+        let store = self.open_store(folder.as_ref()).await?;
         let ns = args
             .namespace
             .as_deref()
-            .or(folder.config.namespace.as_deref());
+            .or_else(|| folder.as_ref().and_then(|f| f.config.namespace.as_deref()));
         let rejected = store
             .reject_changes(
                 ns,
@@ -604,12 +641,12 @@ impl Engine {
     }
 
     pub async fn accept(&self, args: &DecisionArgs) -> Result<()> {
-        let folder = load_folder(&args.dir)?;
-        let store = self.open_store(&folder).await?;
+        let folder = self.load_optional_folder(&args.dir)?;
+        let store = self.open_store(folder.as_ref()).await?;
         let ns = args
             .namespace
             .as_deref()
-            .or(folder.config.namespace.as_deref());
+            .or_else(|| folder.as_ref().and_then(|f| f.config.namespace.as_deref()));
         let accepted = store
             .accept_drift_changes(
                 ns,
@@ -624,8 +661,8 @@ impl Engine {
     }
 
     pub async fn get(&self, args: &GetArgs) -> Result<()> {
-        let folder = load_folder(&args.dir)?;
-        let store = self.open_store(&folder).await?;
+        let folder = self.load_optional_folder(&args.dir)?;
+        let store = self.open_store(folder.as_ref()).await?;
         let ns = args.namespace.as_deref();
 
         match args.kind {
@@ -683,7 +720,7 @@ impl Engine {
 
     pub async fn destroy(&self, args: &DirArgs) -> Result<()> {
         let folder = load_folder(&args.dir)?;
-        let store = self.open_store(&folder).await?;
+        let store = self.open_store(Some(&folder)).await?;
         let batch_id = Uuid::now_v7();
         let owned = store
             .list_resources(None, Some(&folder.config.name))
@@ -893,6 +930,94 @@ fn print_changes_table(changes: &[StoredChange]) {
             ch.name, ch.target_ref, ch.reason, ch.action, ch.decision, ch.phase
         );
     }
+}
+
+fn build_gcp_bootstrap_folder(args: &BootstrapArgs) -> Result<LoadedFolder> {
+    let project = args
+        .gcp_project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("--gcp requires --gcp-project <PROJECT> (or GOOGLE_CLOUD_PROJECT)")?;
+
+    let ns_manifest = ResourceManifest {
+        api_version: CORE_API_VERSION.to_string(),
+        kind: "Namespace".to_string(),
+        metadata: Metadata {
+            name: args.name.clone(),
+            ..Metadata::default()
+        },
+        spec: json!({}),
+    };
+
+    let sql_manifest = ResourceManifest {
+        api_version: "gcp.everyd.dev/v1".to_string(),
+        kind: "CloudSqlInstance".to_string(),
+        metadata: Metadata {
+            name: args.instance.clone(),
+            namespace: Some(args.name.clone()),
+            approval: ApprovalMode::OnDrift,
+            on_delete: OnDelete::Retain,
+            state_store: true,
+            ..Metadata::default()
+        },
+        spec: json!({
+            "project": project,
+            "region": args.gcp_region,
+            "engine": "POSTGRES_17",
+            "tier": args.tier,
+            "highAvailability": !args.no_ha,
+            "iamAuth": true,
+            "requireSsl": true,
+            "connectorOnly": true,
+        }),
+    };
+
+    Ok(LoadedFolder {
+        config: FolderConfig {
+            name: args.name.clone(),
+            namespace: Some(args.name.clone()),
+        },
+        resources: vec![ns_manifest, sql_manifest],
+    })
+}
+
+fn ensure_no_existing_manifests(dir: &Path) -> Result<()> {
+    for name in ["everyd.yaml", "resources.yaml"] {
+        let path = dir.join(name);
+        if path.exists() {
+            bail!(
+                "{} already exists; refusing to overwrite with --write",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn write_bootstrap_manifests(dir: &Path, folder: &LoadedFolder) -> Result<()> {
+    ensure_no_existing_manifests(dir)?;
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("failed to create directory {}", dir.display()))?;
+
+    let everyd_yaml = serde_yaml_ng::to_string(&folder.config)
+        .context("failed to serialize generated everyd.yaml")?;
+    std::fs::write(dir.join("everyd.yaml"), everyd_yaml)
+        .with_context(|| format!("failed to write {}", dir.join("everyd.yaml").display()))?;
+
+    let mut docs = Vec::with_capacity(folder.resources.len());
+    for resource in &folder.resources {
+        let doc = serde_yaml_ng::to_string(resource).with_context(|| {
+            format!(
+                "failed to serialize generated manifest for {}",
+                resource.short_ref()
+            )
+        })?;
+        docs.push(doc);
+    }
+    std::fs::write(dir.join("resources.yaml"), docs.join("---\n"))
+        .with_context(|| format!("failed to write {}", dir.join("resources.yaml").display()))?;
+    Ok(())
 }
 
 fn print_changes_markdown(changes: &[StoredChange]) {
