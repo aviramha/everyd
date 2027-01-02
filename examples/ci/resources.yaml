@@ -1,18 +1,16 @@
-# 1. Once from your machine (Google ADC): everyctl bootstrap ./examples/ci
+# 1. Once from your machine (Google ADC): everyctl bootstrap gcp --project acme-platform
 # 2. CI connects via GitHub OIDC -> GCP WIF -> Cloud SQL IAM auth (no static passwords; see github-workflow.yaml).
 apiVersion: core.everyd.dev/v1
 kind: Namespace
 metadata:
-  name: shop-prod
-  labels:
-    team: shop
-    env: prod
+  name: everyd-system
 ---
 apiVersion: gcp.everyd.dev/v1
 kind: CloudSqlInstance
 metadata:
   name: everyd-state
-  stateStore: true                # provisioned & initialized by `everyctl bootstrap`, then self-managed
+  namespace: everyd-system
+  stateStore: true                # provisioned & initialized by `everyctl bootstrap gcp`, then self-managed
   onDelete: retain                # never delete Everyd's own state database
   approval: onDrift
 spec:
@@ -36,6 +34,7 @@ apiVersion: gcp.everyd.dev/v1
 kind: WorkloadIdentityBinding
 metadata:
   name: ci-propose
+  namespace: everyd-system
 spec:
   project: acme-platform
   pool: github-actions
@@ -47,6 +46,7 @@ apiVersion: gcp.everyd.dev/v1
 kind: WorkloadIdentityBinding
 metadata:
   name: ci-apply
+  namespace: everyd-system
 spec:
   project: acme-platform
   pool: github-actions
@@ -54,10 +54,19 @@ spec:
   serviceAccount: everyd-ci-apply@acme-platform.iam.gserviceaccount.com
   condition: assertion.repository == "acme/infra" && assertion.ref == "refs/heads/main"
 ---
+apiVersion: core.everyd.dev/v1
+kind: Namespace
+metadata:
+  name: shop-prod
+  labels:
+    team: shop
+    env: prod
+---
 apiVersion: gcp.everyd.dev/v1
 kind: CloudSqlInstance
 metadata:
   name: orders
+  namespace: shop-prod
   onDelete: retain
   approval: onDrift
 spec:
@@ -73,6 +82,7 @@ apiVersion: kubernetes.everyd.dev/v1
 kind: Deployment
 metadata:
   name: api
+  namespace: shop-prod
   dependsOn:
     - CloudSqlInstance/orders
 spec:
@@ -80,5 +90,5 @@ spec:
   image: ghcr.io/acme/shop-api:1.4.0
   port: 8080
   env:
-    DATABASE_URL: ${ref("CloudSqlInstance/orders").status.url}  # sensitive: encrypted in PostgreSQL
+    DATABASE_URL: ${ref("CloudSqlInstance/orders").status.url}  # resolved from CloudSqlInstance/orders status.url
     PORT: "8080"

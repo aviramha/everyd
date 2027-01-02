@@ -1,13 +1,20 @@
-use crate::cli::{BootstrapArgs, DecisionArgs, DirArgs, GetArgs, GetKind, OutputFormat, SyncArgs};
-use crate::crypto::Encryptor;
+use crate::cli::{
+    BootstrapGcpArgs, BootstrapTarget, DecisionArgs, DirArgs, GetArgs, GetKind, OutputFormat,
+    SyncArgs,
+};
+use crate::config::{load_client_config, save_client_config};
 use crate::diff::{compute_change_hash, compute_field_diff};
 use crate::gcp::{GcpAuth, derive_state_store_url};
 use crate::manifest::{LoadedFolder, extract_dependencies, load_folder, resolve_spec_refs};
 use crate::model::{
     ApprovalMode, CORE_API_VERSION, ChangeAction, ChangeDecision, ChangePhase, ChangeReason,
-    KindSchema, OnDelete, ResourceManifest, StoredChange, StoredResource,
+    KindSchema, Metadata, OnDelete, ResourceManifest, SYSTEM_NAMESPACE, StoredChange,
+    StoredResource,
 };
-use crate::operator::{Operator, OperatorError, OperatorRegistry};
+use crate::operator::{
+    Operator, OperatorError, OperatorRegistry,
+    gcp::{CloudSqlOperator, parse_iam_users_for_grants},
+};
 use crate::store::{Store, UpsertChangeInput};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -18,12 +25,10 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 const DEFAULT_LEASE_SECONDS: i64 = 120;
-const MAX_READINESS_POLLS: usize = 30;
+const MAX_READINESS_POLLS: usize = 60;
 
 pub struct RuntimeConfig {
     pub database_url_override: Option<String>,
-    pub kms_key_override: Option<String>,
-    pub encryption_key: Option<String>,
     pub actor: String,
 }
 
@@ -41,38 +46,37 @@ impl Engine {
         Self { cfg, gcp, registry }
     }
 
-    async fn open_store(&self, folder: &LoadedFolder) -> Result<(Store, Encryptor)> {
+    async fn open_store(&self, folder: Option<&LoadedFolder>) -> Result<Store> {
         let raw_url = if let Some(url) = &self.cfg.database_url_override {
             url.clone()
-        } else {
-            let state_store = folder
-                .resources
-                .iter()
-                .find(|r| r.metadata.state_store)
-                .context(
-                    "no --database-url / EVERYD_DATABASE_URL set and no manifest marked `metadata.stateStore: true`",
-                )?;
+        } else if let Some(state_store) = folder
+            .into_iter()
+            .flat_map(|f| f.resources.iter())
+            .find(|r| r.metadata.state_store)
+        {
             derive_state_store_url(state_store)?
+        } else if let Some(cfg) = load_client_config() {
+            cfg.database_url
+        } else {
+            bail!(
+                "no state store configured; run `everyctl bootstrap gcp --project <PROJECT>` or set EVERYD_DATABASE_URL"
+            );
         };
 
         let resolved = self.gcp.resolve_cloudsql_url(&raw_url).await?;
         info!(database = %resolved.display_name, "connected to state store");
-        let store = Store::connect(&resolved.postgres_url).await?;
+        let store = Store::connect(&resolved).await?;
         store.migrate().await?;
 
-        let kms_key = self
-            .cfg
-            .kms_key_override
-            .clone()
-            .or_else(|| folder.config.kms_key.clone());
-        let encryptor =
-            Encryptor::from_config(kms_key, self.cfg.encryption_key.clone(), self.gcp.clone())?;
-        Ok((store, encryptor))
+        Ok(store)
     }
 
-    /// Bootstraps the PostgreSQL marked `metadata.stateStore: true`, runs migrations, and adopts it via `Find(key)`.
-    pub async fn bootstrap(&self, args: &BootstrapArgs) -> Result<()> {
-        let folder = load_folder(&args.dir)?;
+    /// Bootstraps a PostgreSQL state store into the standard `everyd-system` namespace,
+    /// runs migrations, adopts it via `Find(key)`, and saves its passwordless URL to local config.
+    pub async fn bootstrap(&self, target: &BootstrapTarget) -> Result<()> {
+        let folder = match target {
+            BootstrapTarget::Gcp(args) => build_gcp_bootstrap_folder(args)?,
+        };
         let state_manifest = folder
             .resources
             .iter()
@@ -116,20 +120,54 @@ impl Engine {
 
         wait_until_ready(op.as_ref(), &ext_id, &state_manifest.spec).await?;
 
-        let (store, encryptor) = self.open_store(&folder).await?;
+        let is_cloudsql = state_manifest.api_version == "gcp.everyd.dev/v1"
+            && state_manifest.kind == "CloudSqlInstance";
+        let using_cloudsql_auth = self
+            .cfg
+            .database_url_override
+            .as_deref()
+            .is_none_or(|u| u.starts_with("cloudsql://"));
+        if is_cloudsql
+            && using_cloudsql_auth
+            && let Some(project) = state_manifest.spec.get("project").and_then(Value::as_str)
+        {
+            let token = self.gcp.access_token().await?;
+            let iam_user = self.gcp.iam_db_username(&token).await?;
+            CloudSqlOperator::ensure_database_and_iam_users(
+                project,
+                &state_manifest.metadata.name,
+                &state_manifest.spec,
+                Some(&iam_user),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+
+        let store = self.open_store(Some(&folder)).await?;
+        if is_cloudsql {
+            store
+                .provision_iam_roles(&parse_iam_users_for_grants(&state_manifest.spec))
+                .await?;
+        }
+        for ns_manifest in folder
+            .resources
+            .iter()
+            .filter(|r| r.api_version == CORE_API_VERSION && r.kind == "Namespace")
+        {
+            let _ = store
+                .ensure_resource(ns_manifest, &folder.owner, &ns_manifest.spec, true)
+                .await?;
+        }
+
         let obs = op
             .observe(&ext_id, &state_manifest.spec)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let schema = op.schema();
-        let enc_status = encryptor
-            .encrypt_sensitive(&obs.status, &schema.sensitive_fields)
-            .await?;
 
         let stored = store
             .ensure_resource(
                 state_manifest,
-                &folder.config.name,
+                &folder.owner,
                 &state_manifest.spec,
                 obs.ready,
             )
@@ -139,22 +177,31 @@ impl Engine {
                 &stored,
                 Some(&ext_id),
                 Some(&obs.spec),
-                &enc_status,
+                &obs.status,
                 obs.ready,
             )
             .await?;
 
+        let state_url = if let Some(url) = &self.cfg.database_url_override {
+            url.clone()
+        } else {
+            derive_state_store_url(state_manifest)?
+        };
+        let cfg_path = save_client_config(&state_url)?;
+
         println!(
-            "Initialized schema and adopted {} into PostgreSQL.",
+            "Initialized schema and adopted {} into PostgreSQL (namespace: {SYSTEM_NAMESPACE}).",
             state_manifest.short_ref()
         );
+        println!("State store URL: {state_url}");
+        println!("Saved config to {}", cfg_path.display());
         Ok(())
     }
 
     /// One-shot reconcile (`--propose` or `--apply`): observes live state, upserts Changes, and executes approved Changes.
     pub async fn sync(&self, args: &SyncArgs) -> Result<()> {
-        let folder = load_folder(&args.dir)?;
-        let (store, encryptor) = self.open_store(&folder).await?;
+        let folder = load_folder(&args.dir, args.owner.as_deref(), args.namespace.as_deref())?;
+        let store = self.open_store(Some(&folder)).await?;
         let batch_id = Uuid::now_v7();
 
         // 1. Ensure all declared resources exist in PostgreSQL and build lookup for dependency wiring.
@@ -167,7 +214,7 @@ impl Engine {
             };
             let initial_ready = manifest.api_version == CORE_API_VERSION;
             let stored = store
-                .ensure_resource(manifest, &folder.config.name, &initial_spec, initial_ready)
+                .ensure_resource(manifest, &folder.owner, &initial_spec, initial_ready)
                 .await?;
             by_short_ref.insert(manifest.short_ref(), stored);
         }
@@ -190,7 +237,7 @@ impl Engine {
 
         // 3. Observe live state & upsert Changes for every non-core resource.
         let mut emitted_changes: Vec<StoredChange> = Vec::new();
-        let ref_docs = build_ref_lookup(&by_short_ref, &encryptor, &self.registry).await?;
+        let ref_docs = build_ref_lookup(&by_short_ref);
 
         for manifest in &folder.resources {
             if manifest.api_version == CORE_API_VERSION {
@@ -210,26 +257,14 @@ impl Engine {
             let schema = op.schema();
 
             // Observe live state (adopting by Find(key) if external_id not yet recorded).
-            // Read-only `--propose` runs never touch or overwrite encrypted sensitive fields.
             let (ext_id, observed) = observe_or_find(op.as_ref(), &stored).await?;
             if let Some(obs) = &observed {
-                let stored_status = if args.apply {
-                    encryptor
-                        .encrypt_sensitive(&obs.status, &schema.sensitive_fields)
-                        .await?
-                } else {
-                    Encryptor::strip_or_preserve_sensitive(
-                        &obs.status,
-                        &stored.status,
-                        &schema.sensitive_fields,
-                    )
-                };
                 store
                     .record_observation(
                         &stored,
                         ext_id.as_deref(),
                         Some(&obs.spec),
-                        &stored_status,
+                        &obs.status,
                         obs.ready,
                     )
                     .await?;
@@ -324,9 +359,7 @@ impl Engine {
             .iter()
             .map(ResourceManifest::short_ref)
             .collect();
-        let owned = store
-            .list_resources(None, Some(&folder.config.name))
-            .await?;
+        let owned = store.list_resources(None, Some(&folder.owner)).await?;
         for res in owned {
             if res.api_version == CORE_API_VERSION || declared_refs.contains(&res.short_ref()) {
                 continue;
@@ -362,7 +395,7 @@ impl Engine {
 
         // 5. If `--apply`, claim and execute all approved Changes in PostgreSQL DAG order.
         if args.apply {
-            self.drain_approved_changes(&store, &encryptor).await?;
+            self.drain_approved_changes(&store).await?;
         }
 
         // 6. Print summary (plain table or PR markdown comment).
@@ -375,7 +408,7 @@ impl Engine {
         Ok(())
     }
 
-    async fn drain_approved_changes(&self, store: &Store, encryptor: &Encryptor) -> Result<()> {
+    async fn drain_approved_changes(&self, store: &Store) -> Result<()> {
         while let Some(change) = store
             .claim_next_approved_change(DEFAULT_LEASE_SECONDS)
             .await?
@@ -400,11 +433,11 @@ impl Engine {
                 .into_iter()
                 .map(|r| (r.short_ref(), r))
                 .collect();
-            let ref_docs = build_ref_lookup(&by_ref, encryptor, &self.registry).await?;
+            let ref_docs = build_ref_lookup(&by_ref);
             let want = resolve_spec_refs(&resource.spec, &ref_docs)?;
 
             let exec_result = self
-                .execute_one_change(store, encryptor, op.as_ref(), &resource, &change, &want)
+                .execute_one_change(store, op.as_ref(), &resource, &change, &want)
                 .await;
 
             match exec_result {
@@ -429,13 +462,11 @@ impl Engine {
     async fn execute_one_change(
         &self,
         store: &Store,
-        encryptor: &Encryptor,
         op: &dyn Operator,
         resource: &StoredResource,
         change: &StoredChange,
         want: &Value,
     ) -> Result<()> {
-        let schema = op.schema();
         let key = resource.crash_safety_key();
 
         match change.action.as_str() {
@@ -452,15 +483,12 @@ impl Engine {
                     Err(e) => return Err(anyhow::anyhow!("{e}")),
                 };
                 let obs = wait_until_ready(op, &ext_id, want).await?;
-                let enc_status = encryptor
-                    .encrypt_sensitive(&obs.status, &schema.sensitive_fields)
-                    .await?;
                 store
                     .record_observation(
                         resource,
                         Some(&ext_id),
                         Some(&obs.spec),
-                        &enc_status,
+                        &obs.status,
                         obs.ready,
                     )
                     .await?;
@@ -474,15 +502,12 @@ impl Engine {
                     .await
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 let obs = wait_until_ready(op, ext_id, want).await?;
-                let enc_status = encryptor
-                    .encrypt_sensitive(&obs.status, &schema.sensitive_fields)
-                    .await?;
                 store
                     .record_observation(
                         resource,
                         Some(ext_id),
                         Some(&obs.spec),
-                        &enc_status,
+                        &obs.status,
                         obs.ready,
                     )
                     .await?;
@@ -501,15 +526,12 @@ impl Engine {
                     .await
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 let obs = wait_until_ready(op, &new_id, want).await?;
-                let enc_status = encryptor
-                    .encrypt_sensitive(&obs.status, &schema.sensitive_fields)
-                    .await?;
                 store
                     .record_observation(
                         resource,
                         Some(&new_id),
                         Some(&obs.spec),
-                        &enc_status,
+                        &obs.status,
                         obs.ready,
                     )
                     .await?;
@@ -530,8 +552,8 @@ impl Engine {
     }
 
     pub async fn diff(&self, args: &DirArgs) -> Result<()> {
-        let folder = load_folder(&args.dir)?;
-        let (store, _) = self.open_store(&folder).await?;
+        let folder = load_folder(&args.dir, args.owner.as_deref(), args.namespace.as_deref())?;
+        let store = self.open_store(Some(&folder)).await?;
         let mut any = false;
 
         for manifest in &folder.resources {
@@ -570,15 +592,10 @@ impl Engine {
     }
 
     pub async fn approve(&self, args: &DecisionArgs) -> Result<()> {
-        let folder = load_folder(&args.dir)?;
-        let (store, _) = self.open_store(&folder).await?;
-        let ns = args
-            .namespace
-            .as_deref()
-            .or(folder.config.namespace.as_deref());
+        let store = self.open_store(None).await?;
         let approved = store
             .approve_changes(
-                ns,
+                args.namespace.as_deref(),
                 args.target.as_deref(),
                 args.batch,
                 args.hash.as_deref(),
@@ -590,15 +607,10 @@ impl Engine {
     }
 
     pub async fn reject(&self, args: &DecisionArgs) -> Result<()> {
-        let folder = load_folder(&args.dir)?;
-        let (store, _) = self.open_store(&folder).await?;
-        let ns = args
-            .namespace
-            .as_deref()
-            .or(folder.config.namespace.as_deref());
+        let store = self.open_store(None).await?;
         let rejected = store
             .reject_changes(
-                ns,
+                args.namespace.as_deref(),
                 args.target.as_deref(),
                 args.batch,
                 args.hash.as_deref(),
@@ -610,15 +622,10 @@ impl Engine {
     }
 
     pub async fn accept(&self, args: &DecisionArgs) -> Result<()> {
-        let folder = load_folder(&args.dir)?;
-        let (store, _) = self.open_store(&folder).await?;
-        let ns = args
-            .namespace
-            .as_deref()
-            .or(folder.config.namespace.as_deref());
+        let store = self.open_store(None).await?;
         let accepted = store
             .accept_drift_changes(
-                ns,
+                args.namespace.as_deref(),
                 args.target.as_deref(),
                 args.batch,
                 args.hash.as_deref(),
@@ -630,8 +637,7 @@ impl Engine {
     }
 
     pub async fn get(&self, args: &GetArgs) -> Result<()> {
-        let folder = load_folder(&args.dir)?;
-        let (store, _) = self.open_store(&folder).await?;
+        let store = self.open_store(None).await?;
         let ns = args.namespace.as_deref();
 
         match args.kind {
@@ -688,12 +694,10 @@ impl Engine {
     }
 
     pub async fn destroy(&self, args: &DirArgs) -> Result<()> {
-        let folder = load_folder(&args.dir)?;
-        let (store, _) = self.open_store(&folder).await?;
+        let folder = load_folder(&args.dir, args.owner.as_deref(), args.namespace.as_deref())?;
+        let store = self.open_store(Some(&folder)).await?;
         let batch_id = Uuid::now_v7();
-        let owned = store
-            .list_resources(None, Some(&folder.config.name))
-            .await?;
+        let owned = store.list_resources(None, Some(&folder.owner)).await?;
         let mut emitted = Vec::new();
 
         for res in owned {
@@ -739,10 +743,10 @@ impl Engine {
         Ok(())
     }
 
-    /// Offline validation of `everyd.yaml`, resource manifests, scoping, unique keys,
+    /// Offline validation of resource manifests, scoping, unique keys,
     /// `stateStore` URL derivation, `${ref(...)}` / `dependsOn` targets, and DAG acyclicity.
     pub fn validate(args: &DirArgs) -> Result<()> {
-        let folder = load_folder(&args.dir)?;
+        let folder = load_folder(&args.dir, args.owner.as_deref(), args.namespace.as_deref())?;
         if folder.resources.is_empty() {
             bail!("no resource manifests found in {}", args.dir.display());
         }
@@ -797,7 +801,7 @@ impl Engine {
             "Validated {} resource(s) in {} (owner: {}).",
             folder.resources.len(),
             args.dir.display(),
-            folder.config.name
+            folder.owner
         );
         Ok(())
     }
@@ -868,30 +872,19 @@ async fn wait_until_ready(
     bail!("timed out waiting for external object `{external_id}` to become ready")
 }
 
-async fn build_ref_lookup(
-    resources: &BTreeMap<String, StoredResource>,
-    encryptor: &Encryptor,
-    registry: &OperatorRegistry,
-) -> Result<BTreeMap<String, Value>> {
+fn build_ref_lookup(resources: &BTreeMap<String, StoredResource>) -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
     for (k, r) in resources {
-        let schema = registry
-            .get(&r.api_version, &r.kind)
-            .map_or_else(KindSchema::default, |op| op.schema());
-        let decrypted_status = encryptor
-            .decrypt_sensitive(&r.status, &schema.sensitive_fields)
-            .await
-            .unwrap_or_else(|_| r.status.clone());
         out.insert(
             k.clone(),
             json!({
                 "metadata": r.metadata,
                 "spec": r.spec,
-                "status": decrypted_status,
+                "status": r.status,
             }),
         );
     }
-    Ok(out)
+    out
 }
 
 fn print_changes_table(changes: &[StoredChange]) {
@@ -910,6 +903,51 @@ fn print_changes_table(changes: &[StoredChange]) {
             ch.name, ch.target_ref, ch.reason, ch.action, ch.decision, ch.phase
         );
     }
+}
+
+fn build_gcp_bootstrap_folder(args: &BootstrapGcpArgs) -> Result<LoadedFolder> {
+    let project = args.project.trim();
+    if project.is_empty() {
+        bail!("--project cannot be empty");
+    }
+
+    let ns_manifest = ResourceManifest {
+        api_version: CORE_API_VERSION.to_string(),
+        kind: "Namespace".to_string(),
+        metadata: Metadata {
+            name: SYSTEM_NAMESPACE.to_string(),
+            ..Metadata::default()
+        },
+        spec: json!({}),
+    };
+
+    let sql_manifest = ResourceManifest {
+        api_version: "gcp.everyd.dev/v1".to_string(),
+        kind: "CloudSqlInstance".to_string(),
+        metadata: Metadata {
+            name: args.instance.clone(),
+            namespace: Some(SYSTEM_NAMESPACE.to_string()),
+            approval: ApprovalMode::OnDrift,
+            on_delete: OnDelete::Retain,
+            state_store: true,
+            ..Metadata::default()
+        },
+        spec: json!({
+            "project": project,
+            "region": args.region,
+            "engine": "POSTGRES_17",
+            "tier": args.tier,
+            "highAvailability": !args.no_ha,
+            "iamAuth": true,
+            "requireSsl": true,
+            "connectorOnly": true,
+        }),
+    };
+
+    Ok(LoadedFolder {
+        owner: SYSTEM_NAMESPACE.to_string(),
+        resources: vec![ns_manifest, sql_manifest],
+    })
 }
 
 fn print_changes_markdown(changes: &[StoredChange]) {

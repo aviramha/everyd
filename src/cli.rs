@@ -13,14 +13,6 @@ pub struct Cli {
     #[arg(long, env = "EVERYD_DATABASE_URL", global = true)]
     pub database_url: Option<String>,
 
-    /// Cloud KMS key resource name for envelope encryption of sensitive fields.
-    #[arg(long, env = "EVERYD_KMS_KEY", global = true)]
-    pub kms_key: Option<String>,
-
-    /// Base64-encoded 32-byte local key for AES-256-GCM envelope encryption when Cloud KMS is not configured.
-    #[arg(long, env = "EVERYD_ENCRYPTION_KEY", global = true)]
-    pub encryption_key: Option<String>,
-
     /// Actor recorded in Change audit columns.
     #[arg(long, env = "EVERYD_ACTOR", global = true)]
     pub actor: Option<String>,
@@ -31,8 +23,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Bootstrap the PostgreSQL resource marked `metadata.stateStore: true`, run migrations, and adopt it.
-    Bootstrap(BootstrapArgs),
+    /// Bootstrap a PostgreSQL state store into the `everyd-system` namespace.
+    Bootstrap(BootstrapCommand),
     /// One-shot reconcile: observe live state, upsert Changes, and optionally apply approved Changes.
     Sync(SyncArgs),
     /// Preview manifest diffs against approved spec and live observed state without writing to PostgreSQL.
@@ -47,29 +39,73 @@ pub enum Command {
     Get(GetArgs),
     /// Propose destructive `delete` Changes for all resources owned by a folder (respecting `onDelete: retain`).
     Destroy(DirArgs),
-    /// Validate `everyd.yaml`, resource manifests, scoping, references, dependency DAG, and `stateStore` config.
+    /// Validate resource manifests, scoping, references, dependency DAG, and `stateStore` config.
     Validate(DirArgs),
 }
 
 #[derive(Debug, Args)]
 pub struct DirArgs {
-    /// Directory containing `everyd.yaml` and resource manifests.
+    /// Directory containing resource manifests.
     #[arg(default_value = ".")]
     pub dir: PathBuf,
+
+    /// Override logical owner name (defaults to directory name).
+    #[arg(long)]
+    pub owner: Option<String>,
+
+    /// Default namespace for resources that omit `metadata.namespace`.
+    #[arg(short = 'n', long)]
+    pub namespace: Option<String>,
 }
 
 #[derive(Debug, Args)]
-pub struct BootstrapArgs {
-    /// Directory containing `everyd.yaml` and a `metadata.stateStore: true` manifest.
-    #[arg(default_value = ".")]
-    pub dir: PathBuf,
+pub struct BootstrapCommand {
+    #[command(subcommand)]
+    pub target: BootstrapTarget,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BootstrapTarget {
+    /// Bootstrap a GCP Cloud SQL PostgreSQL state store in the `everyd-system` namespace.
+    Gcp(BootstrapGcpArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct BootstrapGcpArgs {
+    /// GCP project ID.
+    #[arg(long, env = "GOOGLE_CLOUD_PROJECT")]
+    pub project: String,
+
+    /// GCP region.
+    #[arg(long, default_value = "us-central1")]
+    pub region: String,
+
+    /// Cloud SQL instance name.
+    #[arg(long, default_value = "everyd-state")]
+    pub instance: String,
+
+    /// Cloud SQL machine tier.
+    #[arg(long, default_value = "db-custom-2-7680")]
+    pub tier: String,
+
+    /// Disable regional high availability (use a zonal instance).
+    #[arg(long)]
+    pub no_ha: bool,
 }
 
 #[derive(Debug, Args)]
 pub struct SyncArgs {
-    /// Directory containing `everyd.yaml` and resource manifests.
+    /// Directory containing resource manifests.
     #[arg(default_value = ".")]
     pub dir: PathBuf,
+
+    /// Override logical owner name (defaults to directory name).
+    #[arg(long)]
+    pub owner: Option<String>,
+
+    /// Default namespace for resources that omit `metadata.namespace`.
+    #[arg(short = 'n', long)]
+    pub namespace: Option<String>,
 
     /// Observe live state and upsert pending Changes without executing mutations (default if --apply is not set).
     #[arg(long, conflicts_with = "apply")]
@@ -86,14 +122,10 @@ pub struct SyncArgs {
 
 #[derive(Debug, Args)]
 pub struct DecisionArgs {
-    /// Directory containing `everyd.yaml` (used to locate the canonical `stateStore` if `--database-url` is unset).
-    #[arg(long, default_value = ".")]
-    pub dir: PathBuf,
-
     /// Change name (e.g. `Change/orders-0001` or `orders-0001`).
     pub target: Option<String>,
 
-    /// Namespace of the Change (defaults to `everyd.yaml` namespace).
+    /// Filter by namespace.
     #[arg(short = 'n', long)]
     pub namespace: Option<String>,
 
@@ -124,10 +156,6 @@ pub enum OutputFormat {
 pub struct GetArgs {
     /// Kind to list: `resources`, `changes`, or `namespaces`.
     pub kind: GetKind,
-
-    /// Directory containing `everyd.yaml` (used to locate the canonical `stateStore` if `--database-url` is unset).
-    #[arg(long, default_value = ".")]
-    pub dir: PathBuf,
 
     /// Filter by namespace.
     #[arg(short = 'n', long)]

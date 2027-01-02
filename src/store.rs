@@ -1,3 +1,4 @@
+use crate::gcp::{CloudSqlTunnel, ResolvedDatabase};
 use crate::model::{
     ChangeAction, ChangeDecision, ChangePhase, ChangeReason, Metadata, ResourceManifest,
     StoredChange, StoredResource,
@@ -8,9 +9,11 @@ use rustls::ClientConfig;
 use rustls_platform_verifier::ConfigVerifierExt as _;
 use serde_json::Value;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use time::OffsetDateTime;
 use tokio_postgres::{Config as PgConfig, Row};
 use tokio_postgres_rustls::MakeRustlsConnect;
+use tracing::warn;
 use uuid::Uuid;
 
 const MIGRATION_001: &str = include_str!("../migrations/001_init.sql");
@@ -18,6 +21,7 @@ const MIGRATION_001: &str = include_str!("../migrations/001_init.sql");
 #[derive(Clone)]
 pub struct Store {
     pool: Pool,
+    _tunnel: Option<Arc<CloudSqlTunnel>>,
 }
 
 pub struct UpsertChangeInput<'a> {
@@ -36,13 +40,14 @@ pub struct UpsertChangeInput<'a> {
 }
 
 impl Store {
-    pub async fn connect(database_url: &str) -> Result<Self> {
+    pub async fn connect(resolved: &ResolvedDatabase) -> Result<Self> {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let tls_config = ClientConfig::with_platform_verifier()
             .context("failed to configure rustls platform verifier")?;
         let tls = MakeRustlsConnect::new(tls_config);
 
-        let pg_config: PgConfig = database_url
+        let pg_config: PgConfig = resolved
+            .postgres_url
             .parse()
             .context("invalid PostgreSQL connection URL")?;
         let mgr = Manager::from_config(
@@ -62,7 +67,10 @@ impl Store {
             .get()
             .await
             .context("failed to connect to PostgreSQL")?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            _tunnel: resolved.tunnel.clone(),
+        })
     }
 
     pub async fn migrate(&self) -> Result<()> {
@@ -71,6 +79,66 @@ impl Store {
             .batch_execute(MIGRATION_001)
             .await
             .context("failed to apply PostgreSQL migrations")?;
+        Ok(())
+    }
+
+    /// Creates least-privilege `everyd_admin`, `everyd_proposer`, and `everyd_applier` roles and
+    /// grants them to the Cloud SQL IAM database usernames declared in `spec.iamUsers`.
+    pub async fn provision_iam_roles(&self, iam_users: &[(String, String)]) -> Result<()> {
+        if iam_users.is_empty() {
+            return Ok(());
+        }
+
+        let client = self.pool.get().await?;
+        let role_setup_sql = "\
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'everyd_admin') THEN
+        CREATE ROLE everyd_admin NOLOGIN;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'everyd_proposer') THEN
+        CREATE ROLE everyd_proposer NOLOGIN;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'everyd_applier') THEN
+        CREATE ROLE everyd_applier NOLOGIN;
+    END IF;
+END $$;
+
+GRANT ALL PRIVILEGES ON SCHEMA public TO everyd_admin;
+GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO everyd_admin;
+GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO everyd_admin;
+
+GRANT USAGE ON SCHEMA public TO everyd_proposer;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO everyd_proposer;
+GRANT INSERT, UPDATE ON resources, changes TO everyd_proposer;
+GRANT INSERT, UPDATE, DELETE ON resource_deps TO everyd_proposer;
+GRANT UPDATE ON revisions TO everyd_proposer;
+GRANT INSERT ON changes_history TO everyd_proposer;
+
+GRANT USAGE ON SCHEMA public TO everyd_applier;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO everyd_applier;
+GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO everyd_applier;
+";
+        client
+            .batch_execute(role_setup_sql)
+            .await
+            .context("failed to create Everyd PostgreSQL roles")?;
+
+        for (username, role) in iam_users {
+            if !matches!(
+                role.as_str(),
+                "everyd_admin" | "everyd_proposer" | "everyd_applier"
+            ) {
+                warn!(username = %username, role = %role, "ignoring unknown Everyd IAM role");
+                continue;
+            }
+            let quoted_user = format!("\"{}\"", username.replace('"', "\"\""));
+            let sql = format!("GRANT {role} TO {quoted_user};");
+            client
+                .batch_execute(&sql)
+                .await
+                .with_context(|| format!("failed to grant `{role}` to `{username}`"))?;
+        }
+
         Ok(())
     }
 

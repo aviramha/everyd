@@ -1,5 +1,5 @@
 mod cli;
-mod crypto;
+mod config;
 mod diff;
 mod engine;
 mod gcp;
@@ -32,13 +32,11 @@ async fn main() -> Result<()> {
 
     let engine = Engine::new(RuntimeConfig {
         database_url_override: cli.database_url,
-        kms_key_override: cli.kms_key,
-        encryption_key: cli.encryption_key,
         actor,
     });
 
     match &cli.command {
-        Command::Bootstrap(args) => engine.bootstrap(args).await,
+        Command::Bootstrap(cmd) => engine.bootstrap(&cmd.target).await,
         Command::Sync(args) => engine.sync(args).await,
         Command::Diff(args) => engine.diff(args).await,
         Command::Approve(args) => engine.approve(args).await,

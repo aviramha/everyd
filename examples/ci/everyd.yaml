@@ -1,3 +1,0 @@
-name: shop-prod
-namespace: shop-prod
-kmsKey: projects/acme-platform/locations/us-central1/keyRings/everyd/cryptoKeys/state
