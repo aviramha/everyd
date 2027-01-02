@@ -1,4 +1,4 @@
-use crate::model::{FolderConfig, ResourceManifest};
+use crate::model::{CORE_API_VERSION, DEFAULT_NAMESPACE, ResourceManifest};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
@@ -8,18 +8,16 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct LoadedFolder {
-    pub config: FolderConfig,
+    pub owner: String,
     pub resources: Vec<ResourceManifest>,
 }
 
-/// Loads `everyd.yaml` and all `*.yaml` / `*.yml` resource manifests from a directory (non-recursive except `resources/`).
-pub fn load_folder(dir: &Path) -> Result<LoadedFolder> {
-    let config_path = dir.join("everyd.yaml");
-    let config_raw = fs::read_to_string(&config_path)
-        .with_context(|| format!("failed to read {}", config_path.display()))?;
-    let config: FolderConfig = serde_yaml_ng::from_str(&config_raw)
-        .with_context(|| format!("invalid {}", config_path.display()))?;
-
+/// Loads all `*.yaml` / `*.yml` resource manifests from a directory (non-recursive except `resources/` and `namespaces/`).
+pub fn load_folder(
+    dir: &Path,
+    owner_override: Option<&str>,
+    namespace_override: Option<&str>,
+) -> Result<LoadedFolder> {
     let mut yaml_files = Vec::new();
     collect_yaml_files(dir, &mut yaml_files)?;
     yaml_files.sort();
@@ -30,7 +28,7 @@ pub fn load_folder(dir: &Path) -> Result<LoadedFolder> {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        if file_name == "everyd.yaml" || file_name.contains("workflow") {
+        if file_name.contains("workflow") {
             continue;
         }
         let raw = fs::read_to_string(&path)
@@ -42,34 +40,64 @@ pub fn load_folder(dir: &Path) -> Result<LoadedFolder> {
             if val.is_null() {
                 continue;
             }
-            let mut manifest: ResourceManifest = serde_json::from_value(val)
+            let manifest: ResourceManifest = serde_json::from_value(val)
                 .with_context(|| format!("invalid resource manifest in {}", path.display()))?;
 
-            if manifest.is_global() {
-                if manifest.metadata.namespace.is_some() {
-                    bail!(
-                        "global kind {}/{} in {} must not specify metadata.namespace",
-                        manifest.kind,
-                        manifest.metadata.name,
-                        path.display()
-                    );
-                }
-            } else if manifest.metadata.namespace.is_none() {
-                let default_ns = config.namespace.clone().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "namespaced resource {}/{} in {} has no metadata.namespace and everyd.yaml sets no default",
-                        manifest.kind,
-                        manifest.metadata.name,
-                        path.display()
-                    )
-                })?;
-                manifest.metadata.namespace = Some(default_ns);
+            if manifest.is_global() && manifest.metadata.namespace.is_some() {
+                bail!(
+                    "global kind {}/{} in {} must not specify metadata.namespace",
+                    manifest.kind,
+                    manifest.metadata.name,
+                    path.display()
+                );
             }
             resources.push(manifest);
         }
     }
 
-    Ok(LoadedFolder { config, resources })
+    let owner = owner_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            dir.canonicalize().ok().and_then(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(ToString::to_string)
+            })
+        })
+        .or_else(|| {
+            dir.file_name()
+                .and_then(|n| n.to_str())
+                .map(ToString::to_string)
+        })
+        .unwrap_or_else(|| DEFAULT_NAMESPACE.to_string());
+
+    let default_ns = namespace_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            let mut ns_iter = resources
+                .iter()
+                .filter(|r| r.api_version == CORE_API_VERSION && r.kind == "Namespace")
+                .map(|r| r.metadata.name.clone());
+            let first = ns_iter.next()?;
+            if ns_iter.next().is_none() {
+                Some(first)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| DEFAULT_NAMESPACE.to_string());
+
+    for manifest in &mut resources {
+        if !manifest.is_global() && manifest.metadata.namespace.is_none() {
+            manifest.metadata.namespace = Some(default_ns.clone());
+        }
+    }
+
+    Ok(LoadedFolder { owner, resources })
 }
 
 fn collect_yaml_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {

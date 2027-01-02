@@ -23,8 +23,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Bootstrap a PostgreSQL state store (from manifests, or zero-file via `--gcp --gcp-project`).
-    Bootstrap(BootstrapArgs),
+    /// Bootstrap a PostgreSQL state store into the `everyd-system` namespace.
+    Bootstrap(BootstrapCommand),
     /// One-shot reconcile: observe live state, upsert Changes, and optionally apply approved Changes.
     Sync(SyncArgs),
     /// Preview manifest diffs against approved spec and live observed state without writing to PostgreSQL.
@@ -39,62 +39,73 @@ pub enum Command {
     Get(GetArgs),
     /// Propose destructive `delete` Changes for all resources owned by a folder (respecting `onDelete: retain`).
     Destroy(DirArgs),
-    /// Validate `everyd.yaml`, resource manifests, scoping, references, dependency DAG, and `stateStore` config.
+    /// Validate resource manifests, scoping, references, dependency DAG, and `stateStore` config.
     Validate(DirArgs),
 }
 
 #[derive(Debug, Args)]
 pub struct DirArgs {
-    /// Directory containing `everyd.yaml` and resource manifests.
+    /// Directory containing resource manifests.
     #[arg(default_value = ".")]
     pub dir: PathBuf,
+
+    /// Override logical owner name (defaults to directory name).
+    #[arg(long)]
+    pub owner: Option<String>,
+
+    /// Default namespace for resources that omit `metadata.namespace`.
+    #[arg(short = 'n', long)]
+    pub namespace: Option<String>,
 }
 
 #[derive(Debug, Args)]
-pub struct BootstrapArgs {
-    /// Directory containing `everyd.yaml` and a `metadata.stateStore: true` manifest
-    /// (or destination directory when `--gcp --write` is used).
-    #[arg(default_value = ".")]
-    pub dir: PathBuf,
+pub struct BootstrapCommand {
+    #[command(subcommand)]
+    pub target: BootstrapTarget,
+}
 
-    /// Bootstrap a GCP Cloud SQL PostgreSQL state store directly without existing manifest files.
-    #[arg(long)]
-    pub gcp: bool,
+#[derive(Debug, Subcommand)]
+pub enum BootstrapTarget {
+    /// Bootstrap a GCP Cloud SQL PostgreSQL state store in the `everyd-system` namespace.
+    Gcp(BootstrapGcpArgs),
+}
 
-    /// GCP project ID for `--gcp` bootstrap.
-    #[arg(long, env = "GOOGLE_CLOUD_PROJECT", requires = "gcp")]
-    pub gcp_project: Option<String>,
+#[derive(Debug, Args)]
+pub struct BootstrapGcpArgs {
+    /// GCP project ID.
+    #[arg(long, env = "GOOGLE_CLOUD_PROJECT")]
+    pub project: String,
 
-    /// GCP region for `--gcp` bootstrap.
-    #[arg(long, default_value = "us-central1", requires = "gcp")]
-    pub gcp_region: String,
+    /// GCP region.
+    #[arg(long, default_value = "us-central1")]
+    pub region: String,
 
-    /// Cloud SQL instance name for `--gcp` bootstrap.
-    #[arg(long, default_value = "everyd-state", requires = "gcp")]
+    /// Cloud SQL instance name.
+    #[arg(long, default_value = "everyd-state")]
     pub instance: String,
 
-    /// Cloud SQL machine tier for `--gcp` bootstrap.
-    #[arg(long, default_value = "db-custom-2-7680", requires = "gcp")]
+    /// Cloud SQL machine tier.
+    #[arg(long, default_value = "db-custom-2-7680")]
     pub tier: String,
 
-    /// Logical folder/namespace name for `--gcp` bootstrap.
-    #[arg(long, default_value = "everyd", requires = "gcp")]
-    pub name: String,
-
-    /// Disable regional high availability (use a zonal instance) for `--gcp` bootstrap.
-    #[arg(long, requires = "gcp")]
+    /// Disable regional high availability (use a zonal instance).
+    #[arg(long)]
     pub no_ha: bool,
-
-    /// Write generated `everyd.yaml` and `resources.yaml` into `<dir>` after `--gcp` bootstrap.
-    #[arg(long, requires = "gcp")]
-    pub write: bool,
 }
 
 #[derive(Debug, Args)]
 pub struct SyncArgs {
-    /// Directory containing `everyd.yaml` and resource manifests.
+    /// Directory containing resource manifests.
     #[arg(default_value = ".")]
     pub dir: PathBuf,
+
+    /// Override logical owner name (defaults to directory name).
+    #[arg(long)]
+    pub owner: Option<String>,
+
+    /// Default namespace for resources that omit `metadata.namespace`.
+    #[arg(short = 'n', long)]
+    pub namespace: Option<String>,
 
     /// Observe live state and upsert pending Changes without executing mutations (default if --apply is not set).
     #[arg(long, conflicts_with = "apply")]
@@ -111,14 +122,10 @@ pub struct SyncArgs {
 
 #[derive(Debug, Args)]
 pub struct DecisionArgs {
-    /// Directory containing `everyd.yaml` (used to locate the canonical `stateStore` if `--database-url` is unset).
-    #[arg(long, default_value = ".")]
-    pub dir: PathBuf,
-
     /// Change name (e.g. `Change/orders-0001` or `orders-0001`).
     pub target: Option<String>,
 
-    /// Namespace of the Change (defaults to `everyd.yaml` namespace).
+    /// Filter by namespace.
     #[arg(short = 'n', long)]
     pub namespace: Option<String>,
 
@@ -149,10 +156,6 @@ pub enum OutputFormat {
 pub struct GetArgs {
     /// Kind to list: `resources`, `changes`, or `namespaces`.
     pub kind: GetKind,
-
-    /// Directory containing `everyd.yaml` (used to locate the canonical `stateStore` if `--database-url` is unset).
-    #[arg(long, default_value = ".")]
-    pub dir: PathBuf,
 
     /// Filter by namespace.
     #[arg(short = 'n', long)]

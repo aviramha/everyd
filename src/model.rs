@@ -5,13 +5,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 pub const CORE_API_VERSION: &str = "core.everyd.dev/v1";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FolderConfig {
-    pub name: String,
-    pub namespace: Option<String>,
-}
+pub const SYSTEM_NAMESPACE: &str = "everyd-system";
+pub const DEFAULT_NAMESPACE: &str = "default";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
